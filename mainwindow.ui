@@ -11,12 +11,12 @@
    </rect>
   </property>
   <property name="windowTitle">
-   <string>MainWindow</string>
+   <string>NBody</string>
   </property>
   <property name="locale">
    <locale language="English" country="UnitedKingdom"/>
   </property>
-  <widget class="OpenGLSceneWidget" name="central_widget"/>
+  <widget class="RhiSceneWidget" name="central_widget"/>
   <widget class="QMenuBar" name="menu_bar">
    <property name="geometry">
     <rect>
@@ -31,9 +31,9 @@
  </widget>
  <customwidgets>
   <customwidget>
-   <class>OpenGLSceneWidget</class>
+   <class>RhiSceneWidget</class>
    <extends>QWidget</extends>
-   <header>openglscenewidget.h</header>
+   <header>rhiscenewidget.h</header>
    <container>1</container>
   </customwidget>
  </customwidgets>

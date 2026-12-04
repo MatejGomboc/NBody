@@ -1,18 +1,50 @@
+#include <QByteArray>
+#include <QCoreApplication>
+#include <QFile>
+#include <QShader>
+#include <QString>
+#include <cmath>
 #include <random>
 #include <algorithm>
 #include <functional>
+#include <rhi/qrhi.h>
 #include "nbodysim2d.h"
 
+namespace {
 
-#ifdef _WIN32
-#define WINDOWS_LEAN_AND_MEAN
-#include <windows.h>
-#endif
+struct ParamsGravity { float attr; float rad; uint32_t n; float pad; };
+struct ParamsPositions { float dt; float maxPos; float maxVel; uint32_t n; };
+struct ParamsVelocities { float dt; float maxVel; uint32_t n; float pad; };
+struct ParamsConserve { float attr; float rad; float targetEnergy; uint32_t n; };
 
-#ifdef __linux__
-#include <GL/glx.h>
-#endif
+QString shaderDirPath()
+{
+    const QByteArray env = qgetenv("NBODY_SHADER_DIR");
+    if (!env.isEmpty())
+        return QString::fromLocal8Bit(env);
+    return QCoreApplication::applicationDirPath() + QStringLiteral("/shaders");
+}
 
+QShader loadSpirvShader(const QString& file_name, QShader::Stage stage, std::string& error_message)
+{
+    QFile f(shaderDirPath() + QLatin1Char('/') + file_name);
+    if (!f.open(QIODevice::ReadOnly)) {
+        error_message = "Cannot open shader file " + file_name.toStdString();
+        return QShader();
+    }
+    const QByteArray data = f.readAll();
+    QShader shader;
+    shader.setStage(stage);
+    shader.setShader(QShaderKey(QShader::SpirvShader, QShader::StandardShader), QShaderCode(data));
+    if (!shader.isValid())
+        error_message = "Invalid SPIR-V shader " + file_name.toStdString();
+    return shader;
+}
+
+}
+
+NBodySim2D::NBodySim2D() = default;
+NBodySim2D::~NBodySim2D() = default;
 
 std::vector<float> NBodySim2D::generateRandomLocations(uint32_t num_points, float max_value)
 {
@@ -25,252 +57,187 @@ std::vector<float> NBodySim2D::generateRandomLocations(uint32_t num_points, floa
     return vertices_data;
 }
 
-
-bool NBodySim2D::init(const std::vector<std::string>& sources, cl_GLuint opengl_vertex_buffer_id,
-    uint32_t num_points, float attraction, float radius, float time_step, float max_pos,
-    float max_vel, float max_start_vel, std::string& error_message)
+bool NBodySim2D::init(QRhi* rhi, QRhiCommandBuffer* cb, uint32_t num_points, float attraction, float radius,
+    float time_step, float max_pos, float max_vel, float max_start_vel, std::string& error_message)
 {
-    // find OpenCL platforms
-    cl_int ocl_err;
-    std::vector<cl::Platform> ocl_platforms;
-    cl::Platform::get(&ocl_platforms);
-
-    if (ocl_platforms.empty()) {
-        error_message = "No OpenCL platforms found.";
+    if (num_points == 0 || num_points > MAX_POINTS) {
+        error_message = "Number of points must be in [1, " + std::to_string(MAX_POINTS) + "].";
         return false;
     }
 
-    // find compatible OpenCL device and create OpenCL context
-    for (const cl::Platform& ocl_platform : ocl_platforms) {
-#ifdef _WIN32
-        cl_context_properties ocl_context_props[] = {
-            CL_GL_CONTEXT_KHR, reinterpret_cast<cl_context_properties>(wglGetCurrentContext()),
-            CL_WGL_HDC_KHR, reinterpret_cast<cl_context_properties>(wglGetCurrentDC()),
-            CL_CONTEXT_PLATFORM, reinterpret_cast<cl_context_properties>(ocl_platform()),
-            0
-        };
-#endif
+    m_rhi = rhi;
+    m_num_points = num_points;
+    m_workgroups = static_cast<int>((num_points + 63) / 64);
+    const quint32 buf_size = num_points * 2 * sizeof(float);
 
-#ifdef __linux__
-        cl_context_properties ocl_context_props[] = {
-            CL_GL_CONTEXT_KHR, reinterpret_cast<cl_context_properties>(glXGetCurrentContext()),
-            CL_GLX_DISPLAY_KHR, reinterpret_cast<cl_context_properties>(glXGetCurrentDisplay()),
-            CL_CONTEXT_PLATFORM, reinterpret_cast<cl_context_properties>(ocl_platform()),
-            0
-        };
-#endif
-
-        m_ocl_context = cl::Context(CL_DEVICE_TYPE_ALL, ocl_context_props, nullptr, nullptr, &ocl_err);
-        if (ocl_err != CL_SUCCESS) {
-            continue;
+    auto newStorage = [&](quint32 size) {
+        auto b = std::unique_ptr<QRhiBuffer>(rhi->newBuffer(QRhiBuffer::Immutable, QRhiBuffer::StorageBuffer, size));
+        if (!b->create()) {
+            error_message = "Cannot create storage buffer.";
+            return std::unique_ptr<QRhiBuffer>();
         }
-
-        break;
-    }
-
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "No compatible OpenCL devices found.";
-        return false;
-    }
-
-    // compile OpenCL program
-    cl::Program ocl_program(m_ocl_context, sources, &ocl_err);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot create OpenCL program. Error: " + std::to_string(ocl_err);
-        return false;
-    }
-
-    ocl_err = ocl_program.build("-cl-std=CL1.1");
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "OpenCL build error: " + std::to_string(ocl_err) + "\n";
-        auto build_info = ocl_program.getBuildInfo<CL_PROGRAM_BUILD_LOG>();
-        for (auto& device_log_pair : build_info) {
-            error_message += device_log_pair.second + "\n";
+        return b;
+    };
+    auto newUniform = [&]() {
+        auto b = std::unique_ptr<QRhiBuffer>(rhi->newBuffer(QRhiBuffer::Immutable, QRhiBuffer::UniformBuffer, 64));
+        if (!b->create()) {
+            error_message = "Cannot create uniform buffer.";
+            return std::unique_ptr<QRhiBuffer>();
         }
-        return false;
-    }
+        return b;
+    };
 
-    // create OpenCL kernels
-    m_ocl_kernel_gravity_accelerations = cl::Kernel(ocl_program, "accelerations", &ocl_err);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot create OpenCL kernel (accelerations). Error: " + std::to_string(ocl_err);
+    m_pos = newStorage(buf_size);
+    m_vel = newStorage(buf_size);
+    m_acc = newStorage(buf_size);
+    m_params_gravity = newUniform();
+    m_params_positions = newUniform();
+    m_params_velocities = newUniform();
+    m_params_conserve = newUniform();
+    if (!m_pos || !m_vel || !m_acc || !m_params_gravity || !m_params_positions || !m_params_velocities || !m_params_conserve)
         return false;
-    }
 
-    m_ocl_kernel_leapfrog_positions = cl::Kernel(ocl_program, "positions", &ocl_err);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot create OpenCL kernel (positions). Error: " + std::to_string(ocl_err);
-        return false;
-    }
+    const QShader shader_gravity = loadSpirvShader(QStringLiteral("gravity.spv"), QShader::ComputeStage, error_message);
+    if (!shader_gravity.isValid()) return false;
+    const QShader shader_positions = loadSpirvShader(QStringLiteral("positions.spv"), QShader::ComputeStage, error_message);
+    if (!shader_positions.isValid()) return false;
+    const QShader shader_velocities = loadSpirvShader(QStringLiteral("velocities.spv"), QShader::ComputeStage, error_message);
+    if (!shader_velocities.isValid()) return false;
+    const QShader shader_conserve = loadSpirvShader(QStringLiteral("conserve.spv"), QShader::ComputeStage, error_message);
+    if (!shader_conserve.isValid()) return false;
 
-    m_ocl_kernel_leapfrog_velocities = cl::Kernel(ocl_program, "velocities", &ocl_err);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot create OpenCL kernel (velocities). Error: " + std::to_string(ocl_err);
-        return false;
-    }
+    m_srb_gravity.reset(rhi->newShaderResourceBindings());
+    m_srb_gravity->setBindings({
+        QRhiShaderResourceBinding::storageBuffer(0, QRhiShaderResourceBinding::ComputeStage, m_pos.get()),
+        QRhiShaderResourceBinding::storageBuffer(2, QRhiShaderResourceBinding::ComputeStage, m_acc.get()),
+        QRhiShaderResourceBinding::uniformBuffer(3, QRhiShaderResourceBinding::ComputeStage, m_params_gravity.get()),
+    });
+    if (!m_srb_gravity->create()) { error_message = "Cannot create shader resource bindings (gravity)."; return false; }
 
-    // create OpenCL buffers
-    m_ocl_buffer_pos = cl::BufferGL(m_ocl_context, CL_MEM_READ_WRITE, opengl_vertex_buffer_id, &ocl_err);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot create OpenCL buffer (positions). Error: " + std::to_string(ocl_err);
-        return false;
-    }
+    m_srb_positions.reset(rhi->newShaderResourceBindings());
+    m_srb_positions->setBindings({
+        QRhiShaderResourceBinding::storageBuffer(0, QRhiShaderResourceBinding::ComputeStage, m_pos.get()),
+        QRhiShaderResourceBinding::storageBuffer(1, QRhiShaderResourceBinding::ComputeStage, m_vel.get()),
+        QRhiShaderResourceBinding::storageBuffer(2, QRhiShaderResourceBinding::ComputeStage, m_acc.get()),
+        QRhiShaderResourceBinding::uniformBuffer(3, QRhiShaderResourceBinding::ComputeStage, m_params_positions.get()),
+    });
+    if (!m_srb_positions->create()) { error_message = "Cannot create shader resource bindings (positions)."; return false; }
 
-    std::vector<float> velocities = generateRandomLocations(num_points, max_start_vel);
-    m_ocl_buffer_vel = cl::Buffer(m_ocl_context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, velocities.size() * sizeof(float), velocities.data(), &ocl_err);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot create OpenCL buffer (velocities). Error: " + std::to_string(ocl_err);
-        return false;
-    }
+    m_srb_velocities.reset(rhi->newShaderResourceBindings());
+    m_srb_velocities->setBindings({
+        QRhiShaderResourceBinding::storageBuffer(1, QRhiShaderResourceBinding::ComputeStage, m_vel.get()),
+        QRhiShaderResourceBinding::storageBuffer(2, QRhiShaderResourceBinding::ComputeStage, m_acc.get()),
+        QRhiShaderResourceBinding::uniformBuffer(3, QRhiShaderResourceBinding::ComputeStage, m_params_velocities.get()),
+    });
+    if (!m_srb_velocities->create()) { error_message = "Cannot create shader resource bindings (velocities)."; return false; }
 
-    m_ocl_buffer_acc = cl::Buffer(m_ocl_context, CL_MEM_READ_WRITE, num_points * sizeof(float), nullptr, &ocl_err);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot create OpenCL buffer (accelerations). Error: " + std::to_string(ocl_err);
-        return false;
-    }
+    m_srb_conserve.reset(rhi->newShaderResourceBindings());
+    m_srb_conserve->setBindings({
+        QRhiShaderResourceBinding::storageBuffer(0, QRhiShaderResourceBinding::ComputeStage, m_pos.get()),
+        QRhiShaderResourceBinding::storageBuffer(1, QRhiShaderResourceBinding::ComputeStage, m_vel.get()),
+        QRhiShaderResourceBinding::uniformBuffer(3, QRhiShaderResourceBinding::ComputeStage, m_params_conserve.get()),
+    });
+    if (!m_srb_conserve->create()) { error_message = "Cannot create shader resource bindings (conserve)."; return false; }
 
-    // add arguments to "accelerations" kernel
-    ocl_err = m_ocl_kernel_gravity_accelerations.setArg<cl::BufferGL>(0, m_ocl_buffer_pos);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot add argument to OpenCL kernel (pos->accelerations). Error: " + std::to_string(ocl_err);
-        return false;
-    }
+    auto newPipeline = [&](const QShader& shader, QRhiShaderResourceBindings* srb, std::unique_ptr<QRhiComputePipeline>& pipe) {
+        pipe.reset(rhi->newComputePipeline());
+        pipe->setShaderStages({ { QRhiShaderStage::Compute, shader } });
+        pipe->setShaderResourceBindings(srb);
+        if (!pipe->create()) {
+            error_message = "Cannot create compute pipeline.";
+            return false;
+        }
+        return true;
+    };
+    if (!newPipeline(shader_gravity, m_srb_gravity.get(), m_pipe_gravity)) return false;
+    if (!newPipeline(shader_positions, m_srb_positions.get(), m_pipe_positions)) return false;
+    if (!newPipeline(shader_velocities, m_srb_velocities.get(), m_pipe_velocities)) return false;
+    if (!newPipeline(shader_conserve, m_srb_conserve.get(), m_pipe_conserve)) return false;
 
-    ocl_err = m_ocl_kernel_gravity_accelerations.setArg<cl::Buffer>(1, m_ocl_buffer_acc);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot add argument to OpenCL kernel (acc->accelerations). Error: " + std::to_string(ocl_err);
-        return false;
-    }
+    const std::vector<float> positions = generateRandomLocations(num_points, max_pos);
+    const std::vector<float> velocities = generateRandomLocations(num_points, max_start_vel);
+    const ParamsGravity pcg{ attraction, radius, num_points, 0.0f };
+    const ParamsPositions pcp{ time_step, max_pos, max_vel, num_points };
+    const ParamsVelocities pcv{ time_step, max_vel, num_points, 0.0f };
 
-    ocl_err = m_ocl_kernel_gravity_accelerations.setArg<float>(2, attraction);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot add argument to OpenCL kernel (attr->accelerations). Error: " + std::to_string(ocl_err);
-        return false;
+    double ke0 = 0.0;
+    double pe0 = 0.0;
+    for (uint32_t i = 0; i < num_points; ++i) {
+        const double vx = velocities[2 * i];
+        const double vy = velocities[2 * i + 1];
+        ke0 += 0.5 * (vx * vx + vy * vy);
     }
+    for (uint32_t i = 0; i < num_points; ++i) {
+        for (uint32_t j = i + 1; j < num_points; ++j) {
+            const double dx = static_cast<double>(positions[2 * j]) - positions[2 * i];
+            const double dy = static_cast<double>(positions[2 * j + 1]) - positions[2 * i + 1];
+            const double dist = std::hypot(dx, dy);
+            if (dist > radius)
+                pe0 -= static_cast<double>(attraction) / dist;
+        }
+    }
+    const ParamsConserve pcc{ attraction, radius, static_cast<float>(ke0 + pe0), num_points };
 
-    ocl_err = m_ocl_kernel_gravity_accelerations.setArg<float>(3, radius);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot add argument to OpenCL kernel (rad->accelerations). Error: " + std::to_string(ocl_err);
-        return false;
-    }
-
-    // add arguments to "positions" kernel
-    ocl_err = m_ocl_kernel_leapfrog_positions.setArg<cl::BufferGL>(0, m_ocl_buffer_pos);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot add argument to OpenCL kernel (pos->positions). Error: " + std::to_string(ocl_err);
-        return false;
-    }
-
-    ocl_err = m_ocl_kernel_leapfrog_positions.setArg<cl::Buffer>(1, m_ocl_buffer_vel);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot add argument to OpenCL kernel (vel->positions). Error: " + std::to_string(ocl_err);
-        return false;
-    }
-
-    ocl_err = m_ocl_kernel_leapfrog_positions.setArg<cl::Buffer>(2, m_ocl_buffer_acc);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot add argument to OpenCL kernel (acc->positions). Error: " + std::to_string(ocl_err);
-        return false;
-    }
-
-    ocl_err = m_ocl_kernel_leapfrog_positions.setArg<float>(3, time_step);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot add argument to OpenCL kernel (dt->positions). Error: " + std::to_string(ocl_err);
-        return false;
-    }
-
-    ocl_err = m_ocl_kernel_leapfrog_positions.setArg<float>(4, max_pos);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot add argument to OpenCL kernel (max_pos->positions). Error: " + std::to_string(ocl_err);
-        return false;
-    }
-
-    ocl_err = m_ocl_kernel_leapfrog_positions.setArg<float>(5, max_vel);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot add argument to OpenCL kernel (max_vel->positions). Error: " + std::to_string(ocl_err);
-        return false;
-    }
-
-    // add arguments to "velocities" kernel
-    ocl_err = m_ocl_kernel_leapfrog_velocities.setArg<cl::Buffer>(0, m_ocl_buffer_vel);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot add argument to OpenCL kernel (vel->velocities). Error: " + std::to_string(ocl_err);
-        return false;
-    }
-
-    ocl_err = m_ocl_kernel_leapfrog_velocities.setArg<cl::Buffer>(1, m_ocl_buffer_acc);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot add argument to OpenCL kernel (acc->velocities). Error: " + std::to_string(ocl_err);
-        return false;
-    }
-
-    ocl_err = m_ocl_kernel_leapfrog_velocities.setArg<float>(2, time_step);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot add argument to OpenCL kernel (dt->velocities). Error: " + std::to_string(ocl_err);
-        return false;
-    }
-
-    ocl_err = m_ocl_kernel_leapfrog_velocities.setArg<float>(3, max_vel);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot add argument to OpenCL kernel (max_vel->velocities). Error: " + std::to_string(ocl_err);
-        return false;
-    }
-
-    // create OpenCL command queue
-    m_ocl_cmd_queue = cl::CommandQueue(m_ocl_context, cl::QueueProperties::None, &ocl_err);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot create OpenCL command queue. Error: " + std::to_string(ocl_err);
-        return false;
-    }
+    QRhiResourceUpdateBatch* rub = rhi->nextResourceUpdateBatch();
+    rub->uploadStaticBuffer(m_pos.get(), positions.data());
+    rub->uploadStaticBuffer(m_vel.get(), velocities.data());
+    rub->uploadStaticBuffer(m_params_gravity.get(), 0, sizeof(pcg), &pcg);
+    rub->uploadStaticBuffer(m_params_positions.get(), 0, sizeof(pcp), &pcp);
+    rub->uploadStaticBuffer(m_params_velocities.get(), 0, sizeof(pcv), &pcv);
+    rub->uploadStaticBuffer(m_params_conserve.get(), 0, sizeof(pcc), &pcc);
+    cb->resourceUpdate(rub);
 
     return true;
 }
 
-
-bool NBodySim2D::updateLocations(uint32_t num_points, std::string& error_message)
+void NBodySim2D::step(QRhiCommandBuffer* cb)
 {
-    std::vector<cl::Memory> ogl_objects{ m_ocl_buffer_pos };
-    cl_int ocl_err = m_ocl_cmd_queue.enqueueAcquireGLObjects(&ogl_objects, nullptr, nullptr);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot acquire OpenGL objects. Error: " + std::to_string(ocl_err);
-        return false;
-    }
+    auto run = [&](QRhiComputePipeline* pipe, QRhiShaderResourceBindings* srb) {
+        cb->beginComputePass();
+        cb->setComputePipeline(pipe);
+        cb->setShaderResources(srb);
+        cb->dispatch(m_workgroups, 1, 1);
+        cb->endComputePass();
+    };
+    run(m_pipe_gravity.get(), m_srb_gravity.get());
+    run(m_pipe_positions.get(), m_srb_positions.get());
+    run(m_pipe_gravity.get(), m_srb_gravity.get());
+    run(m_pipe_velocities.get(), m_srb_velocities.get());
+    cb->beginComputePass();
+    cb->setComputePipeline(m_pipe_conserve.get());
+    cb->setShaderResources(m_srb_conserve.get());
+    cb->dispatch(1, 1, 1);
+    cb->endComputePass();
+}
 
-    ocl_err = m_ocl_cmd_queue.enqueueNDRangeKernel(m_ocl_kernel_gravity_accelerations, cl::NDRange(0), cl::NDRange(num_points), cl::NullRange, nullptr, nullptr);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot run OpenCL kernel (accelerations). Error: " + std::to_string(ocl_err);
-        return false;
-    }
+void NBodySim2D::release()
+{
+    m_pipe_gravity.reset();
+    m_pipe_positions.reset();
+    m_pipe_velocities.reset();
+    m_pipe_conserve.reset();
+    m_srb_gravity.reset();
+    m_srb_positions.reset();
+    m_srb_velocities.reset();
+    m_srb_conserve.reset();
+    m_params_gravity.reset();
+    m_params_positions.reset();
+    m_params_velocities.reset();
+    m_params_conserve.reset();
+    m_pos.reset();
+    m_vel.reset();
+    m_acc.reset();
+    m_rhi = nullptr;
+    m_num_points = 0;
+    m_workgroups = 0;
+}
 
-    ocl_err = m_ocl_cmd_queue.enqueueNDRangeKernel(m_ocl_kernel_leapfrog_positions, cl::NDRange(0), cl::NDRange(num_points), cl::NullRange, nullptr, nullptr);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot run OpenCL kernel (positions). Error: " + std::to_string(ocl_err);
-        return false;
-    }
+QRhiBuffer* NBodySim2D::positionBuffer() const
+{
+    return m_pos.get();
+}
 
-    ocl_err = m_ocl_cmd_queue.enqueueNDRangeKernel(m_ocl_kernel_gravity_accelerations, cl::NDRange(0), cl::NDRange(num_points), cl::NullRange, nullptr, nullptr);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot run OpenCL kernel (accelerations). Error: " + std::to_string(ocl_err);
-        return false;
-    }
-
-    ocl_err = m_ocl_cmd_queue.enqueueReleaseGLObjects(&ogl_objects, nullptr, nullptr);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot release OpenGL objects. Error: " + std::to_string(ocl_err);
-        return false;
-    }
-
-    ocl_err = m_ocl_cmd_queue.enqueueNDRangeKernel(m_ocl_kernel_leapfrog_velocities, cl::NDRange(0), cl::NDRange(num_points), cl::NullRange, nullptr, nullptr);
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot run OpenCL kernel (velocities). Error: " + std::to_string(ocl_err);
-        return false;
-    }
-
-    ocl_err = cl::finish();
-    if (ocl_err != CL_SUCCESS) {
-        error_message = "Cannot execute OpenCL finish. Error: " + std::to_string(ocl_err);
-        return false;
-    }
-
-    return true;
+uint32_t NBodySim2D::numPoints() const
+{
+    return m_num_points;
 }

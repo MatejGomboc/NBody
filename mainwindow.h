@@ -3,7 +3,7 @@
 
 #include <QMainWindow>
 #include <QTimer>
-#include "nbodysim2d.h"
+#include <cstdint>
 
 QT_BEGIN_NAMESPACE
 namespace Ui {
@@ -19,7 +19,7 @@ public:
     ~MainWindow();
 
 private:
-    static constexpr uint32_t NUM_POINTS = 1000;
+    static constexpr uint32_t NUM_POINTS = 100;
     static constexpr float ATTRACTION = 1.5e-16f; // Newton's gravity constant * Sun's mass [light years^3 / sun mass / year^2]
     static constexpr float RADIUS = 7.0e-8f; // Sun's radius [light years]
     static constexpr float TIME_STEP = 100000.0f; // years
@@ -30,14 +30,11 @@ private:
     static constexpr int RENDER_UPDATE_TIME_MS = 100;
 
     Ui::MainWindow* m_ui;
-    NBodySim2D m_nbodysim;
     QTimer* m_rendering_timer;
 
 private slots:
-    void openglSceneWidget_errorOccurred(const QString& error_message);
-    void openglSceneWidget_openGlInitialized();
-    void openglSceneWidget_openGlDestroyed();
-    void rendering_timer_timeout();
+    void sceneWidget_errorOccurred(const QString& error_message);
+    void sceneWidget_simulationReady();
 };
 
 #endif // MAINWINDOW_H
