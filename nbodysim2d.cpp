@@ -14,8 +14,8 @@ namespace {
 
 struct ParamsGravity { float attr; float rad; uint32_t n; float pad; };
 struct ParamsPositions { float dt; float maxPos; float maxVel; uint32_t n; };
-struct ParamsVelocities { float dt; float maxVel; uint32_t n; float pad; };
-struct ParamsConserve { float attr; float rad; float targetEnergy; uint32_t n; };
+struct ParamsKick { float dt; float maxVel; float attr; float rad; uint32_t n; };
+struct ParamsConserve { float attr; float rad; float targetEnergy; uint32_t n; uint32_t gw; float pad; };
 
 QString shaderDirPath()
 {
@@ -60,14 +60,14 @@ std::vector<float> NBodySim2D::generateRandomLocations(uint32_t num_points, floa
 bool NBodySim2D::init(QRhi* rhi, QRhiCommandBuffer* cb, uint32_t num_points, float attraction, float radius,
     float time_step, float max_pos, float max_vel, float max_start_vel, std::string& error_message)
 {
-    if (num_points == 0 || num_points > MAX_POINTS) {
-        error_message = "Number of points must be in [1, " + std::to_string(MAX_POINTS) + "].";
+    if (num_points == 0) {
+        error_message = "Number of points must be positive.";
         return false;
     }
 
     m_rhi = rhi;
     m_num_points = num_points;
-    m_workgroups = static_cast<int>((num_points + 63) / 64);
+    m_workgroups = static_cast<int>((num_points + 127) / 128);
     const quint32 buf_size = num_points * 2 * sizeof(float);
 
     auto newStorage = [&](quint32 size) {
@@ -90,19 +90,20 @@ bool NBodySim2D::init(QRhi* rhi, QRhiCommandBuffer* cb, uint32_t num_points, flo
     m_pos = newStorage(buf_size);
     m_vel = newStorage(buf_size);
     m_acc = newStorage(buf_size);
+    m_pe_partial = newStorage(static_cast<quint32>(m_workgroups) * sizeof(float));
     m_params_gravity = newUniform();
     m_params_positions = newUniform();
-    m_params_velocities = newUniform();
+    m_params_kick = newUniform();
     m_params_conserve = newUniform();
-    if (!m_pos || !m_vel || !m_acc || !m_params_gravity || !m_params_positions || !m_params_velocities || !m_params_conserve)
+    if (!m_pos || !m_vel || !m_acc || !m_pe_partial || !m_params_gravity || !m_params_positions || !m_params_kick || !m_params_conserve)
         return false;
 
     const QShader shader_gravity = loadSpirvShader(QStringLiteral("gravity.spv"), QShader::ComputeStage, error_message);
     if (!shader_gravity.isValid()) return false;
     const QShader shader_positions = loadSpirvShader(QStringLiteral("positions.spv"), QShader::ComputeStage, error_message);
     if (!shader_positions.isValid()) return false;
-    const QShader shader_velocities = loadSpirvShader(QStringLiteral("velocities.spv"), QShader::ComputeStage, error_message);
-    if (!shader_velocities.isValid()) return false;
+    const QShader shader_kick = loadSpirvShader(QStringLiteral("kick.spv"), QShader::ComputeStage, error_message);
+    if (!shader_kick.isValid()) return false;
     const QShader shader_conserve = loadSpirvShader(QStringLiteral("conserve.spv"), QShader::ComputeStage, error_message);
     if (!shader_conserve.isValid()) return false;
 
@@ -123,19 +124,20 @@ bool NBodySim2D::init(QRhi* rhi, QRhiCommandBuffer* cb, uint32_t num_points, flo
     });
     if (!m_srb_positions->create()) { error_message = "Cannot create shader resource bindings (positions)."; return false; }
 
-    m_srb_velocities.reset(rhi->newShaderResourceBindings());
-    m_srb_velocities->setBindings({
+    m_srb_kick.reset(rhi->newShaderResourceBindings());
+    m_srb_kick->setBindings({
+        QRhiShaderResourceBinding::storageBuffer(0, QRhiShaderResourceBinding::ComputeStage, m_pos.get()),
         QRhiShaderResourceBinding::storageBuffer(1, QRhiShaderResourceBinding::ComputeStage, m_vel.get()),
-        QRhiShaderResourceBinding::storageBuffer(2, QRhiShaderResourceBinding::ComputeStage, m_acc.get()),
-        QRhiShaderResourceBinding::uniformBuffer(3, QRhiShaderResourceBinding::ComputeStage, m_params_velocities.get()),
+        QRhiShaderResourceBinding::uniformBuffer(3, QRhiShaderResourceBinding::ComputeStage, m_params_kick.get()),
+        QRhiShaderResourceBinding::storageBuffer(4, QRhiShaderResourceBinding::ComputeStage, m_pe_partial.get()),
     });
-    if (!m_srb_velocities->create()) { error_message = "Cannot create shader resource bindings (velocities)."; return false; }
+    if (!m_srb_kick->create()) { error_message = "Cannot create shader resource bindings (kick)."; return false; }
 
     m_srb_conserve.reset(rhi->newShaderResourceBindings());
     m_srb_conserve->setBindings({
-        QRhiShaderResourceBinding::storageBuffer(0, QRhiShaderResourceBinding::ComputeStage, m_pos.get()),
         QRhiShaderResourceBinding::storageBuffer(1, QRhiShaderResourceBinding::ComputeStage, m_vel.get()),
         QRhiShaderResourceBinding::uniformBuffer(3, QRhiShaderResourceBinding::ComputeStage, m_params_conserve.get()),
+        QRhiShaderResourceBinding::storageBuffer(4, QRhiShaderResourceBinding::ComputeStage, m_pe_partial.get()),
     });
     if (!m_srb_conserve->create()) { error_message = "Cannot create shader resource bindings (conserve)."; return false; }
 
@@ -151,14 +153,14 @@ bool NBodySim2D::init(QRhi* rhi, QRhiCommandBuffer* cb, uint32_t num_points, flo
     };
     if (!newPipeline(shader_gravity, m_srb_gravity.get(), m_pipe_gravity)) return false;
     if (!newPipeline(shader_positions, m_srb_positions.get(), m_pipe_positions)) return false;
-    if (!newPipeline(shader_velocities, m_srb_velocities.get(), m_pipe_velocities)) return false;
+    if (!newPipeline(shader_kick, m_srb_kick.get(), m_pipe_kick)) return false;
     if (!newPipeline(shader_conserve, m_srb_conserve.get(), m_pipe_conserve)) return false;
 
     const std::vector<float> positions = generateRandomLocations(num_points, max_pos);
     const std::vector<float> velocities = generateRandomLocations(num_points, max_start_vel);
     const ParamsGravity pcg{ attraction, radius, num_points, 0.0f };
     const ParamsPositions pcp{ time_step, max_pos, max_vel, num_points };
-    const ParamsVelocities pcv{ time_step, max_vel, num_points, 0.0f };
+    const ParamsKick pck{ time_step, max_vel, attraction, radius, num_points };
 
     double ke0 = 0.0;
     double pe0 = 0.0;
@@ -176,14 +178,14 @@ bool NBodySim2D::init(QRhi* rhi, QRhiCommandBuffer* cb, uint32_t num_points, flo
                 pe0 -= static_cast<double>(attraction) / dist;
         }
     }
-    const ParamsConserve pcc{ attraction, radius, static_cast<float>(ke0 + pe0), num_points };
+    const ParamsConserve pcc{ attraction, radius, static_cast<float>(ke0 + pe0), num_points, static_cast<uint32_t>(m_workgroups), 0.0f };
 
     QRhiResourceUpdateBatch* rub = rhi->nextResourceUpdateBatch();
     rub->uploadStaticBuffer(m_pos.get(), positions.data());
     rub->uploadStaticBuffer(m_vel.get(), velocities.data());
     rub->uploadStaticBuffer(m_params_gravity.get(), 0, sizeof(pcg), &pcg);
     rub->uploadStaticBuffer(m_params_positions.get(), 0, sizeof(pcp), &pcp);
-    rub->uploadStaticBuffer(m_params_velocities.get(), 0, sizeof(pcv), &pcv);
+    rub->uploadStaticBuffer(m_params_kick.get(), 0, sizeof(pck), &pck);
     rub->uploadStaticBuffer(m_params_conserve.get(), 0, sizeof(pcc), &pcc);
     cb->resourceUpdate(rub);
 
@@ -202,7 +204,7 @@ void NBodySim2D::step(QRhiCommandBuffer* cb)
     run(m_pipe_gravity.get(), m_srb_gravity.get());
     run(m_pipe_positions.get(), m_srb_positions.get());
     run(m_pipe_gravity.get(), m_srb_gravity.get());
-    run(m_pipe_velocities.get(), m_srb_velocities.get());
+    run(m_pipe_kick.get(), m_srb_kick.get());
     cb->beginComputePass();
     cb->setComputePipeline(m_pipe_conserve.get());
     cb->setShaderResources(m_srb_conserve.get());
@@ -214,19 +216,20 @@ void NBodySim2D::release()
 {
     m_pipe_gravity.reset();
     m_pipe_positions.reset();
-    m_pipe_velocities.reset();
+    m_pipe_kick.reset();
     m_pipe_conserve.reset();
     m_srb_gravity.reset();
     m_srb_positions.reset();
-    m_srb_velocities.reset();
+    m_srb_kick.reset();
     m_srb_conserve.reset();
     m_params_gravity.reset();
     m_params_positions.reset();
-    m_params_velocities.reset();
+    m_params_kick.reset();
     m_params_conserve.reset();
     m_pos.reset();
     m_vel.reset();
     m_acc.reset();
+    m_pe_partial.reset();
     m_rhi = nullptr;
     m_num_points = 0;
     m_workgroups = 0;

@@ -49,8 +49,8 @@ RhiSceneWidget::~RhiSceneWidget()
 bool RhiSceneWidget::configure(uint32_t num_points, float attraction, float radius, float time_step,
     float max_pos, float max_vel, float max_start_vel, float zoom, QString& error_message)
 {
-    if (num_points == 0 || num_points > NBodySim2D::MAX_POINTS) {
-        error_message = QStringLiteral("Number of points must be in [1, %1].").arg(NBodySim2D::MAX_POINTS);
+    if (num_points == 0) {
+        error_message = QStringLiteral("Number of points must be positive.");
         return false;
     }
     m_num_points = num_points;

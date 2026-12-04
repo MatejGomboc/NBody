@@ -19,7 +19,7 @@ public:
     ~MainWindow();
 
 private:
-    static constexpr uint32_t NUM_POINTS = 100;
+    static constexpr uint32_t NUM_POINTS = 10000;
     static constexpr float ATTRACTION = 1.5e-16f; // Newton's gravity constant * Sun's mass [light years^3 / sun mass / year^2]
     static constexpr float RADIUS = 7.0e-8f; // Sun's radius [light years]
     static constexpr float TIME_STEP = 100000.0f; // years

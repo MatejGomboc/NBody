@@ -25,7 +25,7 @@ add_executable(NBody
     nbodysim2d.cpp
 )
 
-set(NBODY_SHADERS gravity positions velocities conserve points_vert points_frag)
+set(NBODY_SHADERS gravity positions kick conserve points_vert points_frag)
 set(NBODY_SPV_FILES "")
 foreach(shader ${NBODY_SHADERS})
     set(spv_file ${CMAKE_BINARY_DIR}/shaders/${shader}.spv)

@@ -3,17 +3,18 @@
 [[vk::binding(2, 0)]] StructuredBuffer<float2> acc;
 [[vk::binding(3, 0)]] cbuffer Params { float dt; float maxPos; float maxVel; uint n; };
 
-[numthreads(64, 1, 1)]
+[numthreads(128, 1, 1)]
 [shader("compute")]
 void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= n) return;
+    uint i = id.x;
+    if (i >= n) return;
     float dt2 = dt * 0.5;
-    vel[id.x] += dt2 * acc[id.x];
-    float s = length(vel[id.x]);
-    if (s > maxVel) vel[id.x] = (maxVel / s) * vel[id.x];
-    pos[id.x] += dt * vel[id.x];
-    if (pos[id.x].x > maxPos) { pos[id.x].x = maxPos; vel[id.x].x = -vel[id.x].x; }
-    if (pos[id.x].x < -maxPos) { pos[id.x].x = -maxPos; vel[id.x].x = -vel[id.x].x; }
-    if (pos[id.x].y > maxPos) { pos[id.x].y = maxPos; vel[id.x].y = -vel[id.x].y; }
-    if (pos[id.x].y < -maxPos) { pos[id.x].y = -maxPos; vel[id.x].y = -vel[id.x].y; }
+    vel[i] += dt2 * acc[i];
+    float s = length(vel[i]);
+    if (s > maxVel) vel[i] = (maxVel / s) * vel[i];
+    pos[i] += dt * vel[i];
+    if (pos[i].x > maxPos) { pos[i].x = maxPos; vel[i].x = -vel[i].x; }
+    if (pos[i].x < -maxPos) { pos[i].x = -maxPos; vel[i].x = -vel[i].x; }
+    if (pos[i].y > maxPos) { pos[i].y = maxPos; vel[i].y = -vel[i].y; }
+    if (pos[i].y < -maxPos) { pos[i].y = -maxPos; vel[i].y = -vel[i].y; }
 }

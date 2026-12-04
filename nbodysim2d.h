@@ -14,8 +14,6 @@ class QRhiShaderResourceBindings;
 
 class NBodySim2D {
 public:
-    static constexpr uint32_t MAX_POINTS = 100;
-
     NBodySim2D();
     ~NBodySim2D();
 
@@ -36,17 +34,18 @@ private:
     std::unique_ptr<QRhiBuffer> m_pos;
     std::unique_ptr<QRhiBuffer> m_vel;
     std::unique_ptr<QRhiBuffer> m_acc;
+    std::unique_ptr<QRhiBuffer> m_pe_partial;
     std::unique_ptr<QRhiBuffer> m_params_gravity;
     std::unique_ptr<QRhiBuffer> m_params_positions;
-    std::unique_ptr<QRhiBuffer> m_params_velocities;
+    std::unique_ptr<QRhiBuffer> m_params_kick;
     std::unique_ptr<QRhiBuffer> m_params_conserve;
     std::unique_ptr<QRhiShaderResourceBindings> m_srb_gravity;
     std::unique_ptr<QRhiShaderResourceBindings> m_srb_positions;
-    std::unique_ptr<QRhiShaderResourceBindings> m_srb_velocities;
+    std::unique_ptr<QRhiShaderResourceBindings> m_srb_kick;
     std::unique_ptr<QRhiShaderResourceBindings> m_srb_conserve;
     std::unique_ptr<QRhiComputePipeline> m_pipe_gravity;
     std::unique_ptr<QRhiComputePipeline> m_pipe_positions;
-    std::unique_ptr<QRhiComputePipeline> m_pipe_velocities;
+    std::unique_ptr<QRhiComputePipeline> m_pipe_kick;
     std::unique_ptr<QRhiComputePipeline> m_pipe_conserve;
 };
 
