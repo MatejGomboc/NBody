@@ -113,3 +113,27 @@ forward    72000    -3.191e-15     4.841e-15  0 (exact)    2.776e-17     5      
 forward    73000    -3.343e-15     9.682e-15  0 (exact)    2.776e-17     5             -      89.49
 forward    74000    -3.647e-15     1.162e-14  0 (exact)    5.551e-17     5             -      90.51
 === segment 2 ended with status 124
+=== segment 3/3 2026-12-04T22:32:53Z
+device     llvmpipe (LLVM 20.1.2, 256 bits)
+scenario   cluster, N=4096, dt=0.002, steps=100000000, iterations=16, softening=0.01
+velocity   128-bit fixed point, quantum 2^-83
+resumed    from /home/user/NBody/runs/cluster4096/state.ck at step 74000 (errors stay relative to step 0)
+
+  phase     step       dE/|E0|       dL/|L0| dP[quanta]     residual iters   max|x-xref|    ms/step
+forward    75000    -3.951e-15     1.339e-14  0 (exact)    1.110e-16     5             -      92.48
+forward    76000    -4.406e-15     1.113e-14  0 (exact)    5.551e-17     5             -      91.25
+forward    77000    -4.710e-15     5.809e-15  0 (exact)    5.551e-17     5             -      91.76
+forward    78000    -5.318e-15     9.843e-15  0 (exact)    5.551e-17     5             -      90.52
+forward    79000    -5.774e-15     6.777e-15  0 (exact)    5.551e-17     5             -      90.96
+forward    80000    -6.230e-15     1.210e-14  0 (exact)    5.551e-17     5             -      91.73
+forward    81000    -6.686e-15     1.565e-14  0 (exact)    0.000e+00     6             -      91.91
+forward    82000    -6.838e-15     1.920e-14  0 (exact)    5.551e-17     5             -      91.13
+forward    83000    -7.445e-15     2.098e-14  0 (exact)    5.551e-17     5             -      90.07
+forward    84000    -8.053e-15     2.049e-14  0 (exact)    5.551e-17     5             -      89.84
+forward    85000    -8.661e-15     1.985e-14  0 (exact)    5.551e-17     5             -      91.01
+forward    86000    -9.117e-15     2.162e-14  0 (exact)    5.551e-17     6             -      88.67
+forward    87000    -1.018e-14     1.920e-14  0 (exact)    5.551e-17     5             -      88.91
+forward    88000    -1.064e-14     2.420e-14  0 (exact)    1.665e-16     5             -      89.32
+forward    89000    -1.170e-14     2.243e-14  0 (exact)    5.551e-17     5             -      87.88
+forward    90000    -1.276e-14     2.324e-14  0 (exact)    0.000e+00     6             -      87.91
+=== segment 3 ended with status 124
