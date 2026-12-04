@@ -12,6 +12,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <random>
 #include "nbodysim2d.h"
 #include "selfcheck.h"
 #include "simconfig.h"
@@ -251,6 +252,139 @@ void toWords(i128 v, uint64_t w[2])
     w[1] = hi(v);
 }
 
+bool initSimExact(QRhi& rhi, NBodySim2D& sim, const NBodyParams& params, double quantum, const std::vector<double>& pos,
+                  const std::vector<Vel128>& vel, const std::vector<double>& acc)
+{
+    QRhiCommandBuffer* cb = nullptr;
+    QString error;
+    if (rhi.beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess)
+        return false;
+    const bool ok = sim.initExact(&rhi, cb, params, quantum, pos, vel, acc, error);
+    rhi.endOffscreenFrame();
+    if (!ok)
+        std::fprintf(stderr, "%s\n", qPrintable(error));
+    return ok;
+}
+
+// Largest Lyapunov exponent by Benettin's method: a shadow copy starts D0 away in phase space
+// (positions and velocities, Euclidean norm over all 4N coordinates, in the scenario's units). Every
+// `every` steps the separation d is measured, ln(d / D0) accumulated, and the shadow pulled back to
+// distance D0 along the same direction, so the pair stays in the linear regime. lambda = sum / t.
+int runLyapunov(QRhi& rhi, const Scenario& sc, double d0, uint32_t every, uint32_t steps, uint32_t seed, const QString& csv_path)
+{
+    const uint32_t n = sc.state.size();
+    const size_t n2 = 2 * static_cast<size_t>(n);
+    NBodySim2D a, b;
+    const double quantum = velocityQuantum(sc.state, sc.params);
+    const std::vector<double> zeros(n2, 0.0);
+    if (!initSimExact(rhi, a, sc.params, quantum, sc.state.pos, toFixedPoint(sc.state.vel, quantum), zeros))
+        return 2;
+
+    std::mt19937_64 gen(seed * 0x9E3779B97F4A7C15ull + 1);
+    std::normal_distribution<double> normal(0.0, 1.0);
+    std::vector<double> dir(2 * n2);
+    double norm = 0.0;
+    for (double& x : dir) {
+        x = normal(gen);
+        norm += x * x;
+    }
+    std::vector<double> pos_b(n2), vel_b(n2);
+    for (size_t i = 0; i < n2; ++i) {
+        pos_b[i] = sc.state.pos[i] + d0 * dir[i] / std::sqrt(norm);
+        vel_b[i] = sc.state.vel[i] + d0 * dir[n2 + i] / std::sqrt(norm);
+    }
+    if (!initSimExact(rhi, b, sc.params, quantum, pos_b, toFixedPoint(vel_b, quantum), zeros))
+        return 2;
+
+    GpuInvariants inv0;
+    if (!measure(&rhi, a, inv0))
+        return 2;
+    // Henon's crossing time, with unit point masses: M = N, G = attraction.
+    const double mass = static_cast<double>(n);
+    const double t_cross = sc.params.attraction * std::pow(mass, 2.5) / std::pow(2.0 * std::fabs(inv0.energy()), 1.5);
+    const double dt = sc.params.time_step;
+    std::printf("lyapunov   N=%u, dt=%g, softening=%g, D0=%g, renormalised every %u steps, crossing time t_cr=%.4g\n", n, dt,
+        sc.params.softening, d0, every, t_cross);
+
+    std::unique_ptr<QFile> csv_file;
+    std::unique_ptr<QTextStream> csv;
+    if (!csv_path.isEmpty()) {
+        csv_file = std::make_unique<QFile>(csv_path);
+        if (!csv_file->open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
+            return 2;
+        csv = std::make_unique<QTextStream>(csv_file.get());
+        csv->setRealNumberPrecision(10);
+        *csv << "step,time,t_over_tcross,log_growth,lambda,lambda_tcross,lambda_tcross_late\n";
+    }
+    std::printf("\n%8s %10s %9s %12s %12s %14s\n", "step", "t", "t/t_cr", "ln(d/D0)", "lambda", "lambda*t_cr");
+
+    double sum = 0.0, sum_late = 0.0;
+    uint32_t done = 0, late_start = steps / 2;
+    const uint32_t print_every = std::max(every, steps / 40 / every * every);
+    while (done < steps) {
+        const uint32_t k = std::min(every, steps - done);
+        double ms = 0.0;
+        if (!runSteps(&rhi, a, k, ms) || !runSteps(&rhi, b, k, ms))
+            return 2;
+        done += k;
+        std::vector<double> pa, pb;
+        std::vector<Vel128> va, vb;
+        if (!readBack(&rhi, a.positionBuffer(), pa, n2) || !readBack(&rhi, b.positionBuffer(), pb, n2) || !readBack(&rhi, a.velocityBuffer(), va, n)
+            || !readBack(&rhi, b.velocityBuffer(), vb, n))
+            return 2;
+        double d2 = 0.0;
+        for (size_t i = 0; i < n2; ++i)
+            d2 += (pb[i] - pa[i]) * (pb[i] - pa[i]);
+        for (size_t i = 0; i < n; ++i) {
+            const double dx = toDouble(unpackX(vb[i]) - unpackX(va[i]), quantum);
+            const double dy = toDouble(unpackY(vb[i]) - unpackY(va[i]), quantum);
+            d2 += dx * dx + dy * dy;
+        }
+        const double d = std::sqrt(d2);
+        const double growth = std::log(d / d0);
+        sum += growth;
+        if (done > late_start)
+            sum_late += growth;
+        const double t = done * dt;
+        const double lambda = sum / t;
+        const double lambda_late = done > late_start ? sum_late / ((done - late_start) * dt) : NAN;
+        if (done % print_every == 0 || done == steps) {
+            std::printf("%8u %10.4f %9.3f %12.4f %12.5g %14.5g\n", done, t, t / t_cross, growth, lambda, lambda * t_cross);
+            std::fflush(stdout);
+        }
+        if (csv)
+            *csv << done << ',' << t << ',' << t / t_cross << ',' << growth << ',' << lambda << ',' << lambda * t_cross << ','
+                 << lambda_late * t_cross << '\n';
+
+        // Pull the shadow back to distance D0 along the current separation.
+        const double f = d0 / d;
+        for (size_t i = 0; i < n2; ++i)
+            pb[i] = pa[i] + (pb[i] - pa[i]) * f;
+        for (size_t i = 0; i < n; ++i) {
+            const i128 dx = fromDouble(toDouble(unpackX(vb[i]) - unpackX(va[i]), 1.0) * f, 1.0);
+            const i128 dy = fromDouble(toDouble(unpackY(vb[i]) - unpackY(va[i]), 1.0) * f, 1.0);
+            vb[i] = pack(unpackX(va[i]) + dx, unpackY(va[i]) + dy);
+        }
+        QRhiCommandBuffer* cb = nullptr;
+        if (rhi.beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess)
+            return 2;
+        QRhiResourceUpdateBatch* rub = rhi.nextResourceUpdateBatch();
+        rub->uploadStaticBuffer(b.positionBuffer(), pb.data());
+        rub->uploadStaticBuffer(b.velocityBuffer(), vb.data());
+        cb->resourceUpdate(rub);
+        rhi.endOffscreenFrame();
+    }
+    const double t = steps * dt;
+    const double lambda = sum / t;
+    const double lambda_late = sum_late / ((steps - late_start) * dt);
+    std::printf("\nlambda     %.5g per time unit = %.4g per crossing time (whole run)\n", lambda, lambda * t_cross);
+    std::printf("           %.5g per time unit = %.4g per crossing time (second half)\n", lambda_late, lambda_late * t_cross);
+    std::printf("lyapunov time 1/lambda = %.4g = %.4g crossing times\n", 1.0 / lambda_late, 1.0 / (lambda_late * t_cross));
+    std::printf("horizon   an error of 1e-16 grows to O(1) after ln(1e16)/lambda = %.4g = %.4g crossing times\n",
+        std::log(1e16) / lambda_late, std::log(1e16) / (lambda_late * t_cross));
+    return 0;
+}
+
 } // namespace
 
 int runSelfCheck(const QStringList& arguments)
@@ -278,6 +412,8 @@ int runSelfCheck(const QStringList& arguments)
         { QStringLiteral("bench"), QStringLiteral("Only time the steps for each of these comma-separated point counts."), QStringLiteral("list") },
         { QStringLiteral("checkpoint"), QStringLiteral("Save the exact state to FILE at every measurement (atomically). If FILE exists, resume from it: "
                                                        "--steps is then the total to reach, and --csv is appended to."), QStringLiteral("file") },
+        { QStringLiteral("lyapunov"), QStringLiteral("Measure the largest Lyapunov exponent (Benettin's method): a second copy perturbed by D0 in phase space, "
+                                                     "renormalised every --report-every steps (default 20)."), QStringLiteral("d0") },
         { QStringLiteral("report-every"), QStringLiteral("Measure (and checkpoint) every N steps instead of --reports times."), QStringLiteral("n") },
     });
     parser.process(arguments);
@@ -358,6 +494,17 @@ int runSelfCheck(const QStringList& arguments)
             return 2;
         }
     }
+    if (parser.isSet(QStringLiteral("lyapunov"))) {
+        const uint32_t n = parser.value(QStringLiteral("points")).toUInt();
+        const double d0 = parser.value(QStringLiteral("lyapunov")).toDouble();
+        const uint32_t every = std::max(1u, parser.value(QStringLiteral("report-every")).toUInt() > 0 ? parser.value(QStringLiteral("report-every")).toUInt() : 20u);
+        if (n < 2 || !(d0 > 0.0)) {
+            std::fprintf(stderr, "--lyapunov needs D0 > 0 and at least 2 points.\n");
+            return 2;
+        }
+        return runLyapunov(*rhi, makeScenario(n), d0, every, steps, seed, parser.value(QStringLiteral("csv")));
+    }
+
     const uint32_t n = resume ? resume->h.n : parser.value(QStringLiteral("points")).toUInt();
     if (n < 2) {
         std::fprintf(stderr, "Need at least 2 points.\n");

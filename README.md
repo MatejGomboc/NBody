@@ -281,6 +281,21 @@ With `commit` it also commits and pushes the run directory after each segment:
 tools/longrun.sh runs/long 1800 4 commit -- --points 4096 --steps 1000000 --report-every 1000
 ```
 
+### Chaos: the largest Lyapunov exponent
+
+```sh
+xvfb-run -a ./build/NBody --check --lyapunov 1e-10 --points 512 --steps 4000 --csv lyap.csv
+```
+
+`--lyapunov D0` measures how fast nearby trajectories separate, using Benettin's method. A
+shadow copy of the system starts D0 away in phase space (all 4N position and velocity
+coordinates). Every `--report-every` steps (default 20) the separation d is measured,
+ln(d/D0) is accumulated, and the shadow is pulled back to distance D0 along the same direction.
+The exponent is λ = Σ ln(d/D0) / t. It is reported per time unit and per crossing time
+t_cr = G M^{5/2} / (2|E|)^{3/2}, for the whole run and for its second half (after the
+transient). The output also gives the Lyapunov time 1/λ and the predictability horizon
+ln(10¹⁶)/λ, which is how long a rounding error of 1e-16 takes to grow to order one.
+
 `--leapfrog` adds a textbook double-precision leapfrog on the CPU for comparison.
 `--time-reverse` integrates back to the start. The run passes when momentum is exact,
 |ΔE/E| ≤ 1e-11, the GPU matches the CPU mirror to 1e-10, and no overflow occurred.
