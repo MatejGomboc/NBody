@@ -1,6 +1,6 @@
 # NBody
 
-Linux-only 2D N-body gravitational simulation (up to 100 point masses).
+Linux-only 2D N-body gravitational simulation (no cap on the number of point masses; default 10000).
 Physics runs as Vulkan compute shaders written in [Slang](https://shader-slang.org),
 rendering goes through a `QRhiWidget` (Vulkan backend) that draws the same GPU buffer
 the compute kernels write to, so positions never leave the GPU.
@@ -42,11 +42,13 @@ Shaders are loaded from `<binary dir>/shaders`; override with `NBODY_SHADER_DIR`
 
 ## Simulation
 
-Leapfrog (kick-drift-kick) integration of Newtonian gravity (`shaders/gravity.slang`,
-`shaders/positions.slang`, `shaders/velocities.slang`) plus a single-workgroup
-projection kernel (`shaders/conserve.slang`) that removes net momentum and rescales
-velocities so total energy equals the initial energy every step, with compensated
-(Neumaier) summation. Result: energy and momentum are conserved to machine noise
-(float32 on GPU: drift 0 over 1000 steps; double on CPU: ~6e-16). Units: light years,
-years, solar masses. 100 bodies, 100 ms render timer, reflective box at +-10000 ly,
-speed clamp at 0.3 ly/yr, softening at the Sun's radius.
+Leapfrog (kick-drift-kick) integration of Newtonian gravity, fused into 3 scalable
+compute kernels per step: `gravity.slang` (accelerations), `positions.slang`
+(half-kick + drift + walls), `kick.slang` (recomputed accelerations + second
+half-kick, and per-workgroup partial potential energy). A single-workgroup projection
+kernel (`conserve.slang`) then removes net momentum and rescales velocities so total
+energy equals the initial energy every step; all reductions use compensated (Neumaier)
+summation, so energy and momentum are conserved to machine noise (float32 on GPU:
+drift 0 over 1000 steps at N=100/1000/5000 on lavapipe; double on CPU: ~6e-16).
+Units: light years, years, solar masses. 100 ms render timer, reflective box at
++-10000 ly, speed clamp at 0.3 ly/yr, softening at the Sun's radius.

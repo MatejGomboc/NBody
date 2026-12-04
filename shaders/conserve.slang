@@ -1,5 +1,5 @@
 [[vk::binding(1, 0)]] RWStructuredBuffer<float2> vel;
-[[vk::binding(3, 0)]] cbuffer Params { float attr; float rad; float targetEnergy; uint n; uint gw; float pad; };
+[[vk::binding(3, 0)]] cbuffer Params { float attr; float rad; float targetEnergy; uint n; uint gw; float2 targetMean; };
 [[vk::binding(4, 0)]] StructuredBuffer<float> pePartial;
 
 groupshared float2 spsum[128];
@@ -48,7 +48,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x == 0u) {
         float2 mean = spsum[0] / float(n);
         float ke = sksum[0] - float(n) * 0.5 * dot(mean, mean);
-        float target_ke = targetEnergy - spesum[0];
+        float target_ke = targetEnergy - spesum[0] - float(n) * 0.5 * dot(targetMean, targetMean);
         sscale = (ke > 0.0 && target_ke > 0.0) ? sqrt(target_ke / ke) : 1.0;
         smean[0] = mean.x;
         smean[1] = mean.y;
@@ -57,5 +57,5 @@ void main(uint3 id : SV_DispatchThreadID) {
     float2 mean = float2(smean[0], smean[1]);
     float s = sscale;
     for (uint i = id.x; i < n; i += 128u)
-        vel[i] = (vel[i] - mean) * s;
+        vel[i] = targetMean + (vel[i] - mean) * s;
 }

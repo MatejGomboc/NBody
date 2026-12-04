@@ -15,7 +15,7 @@ namespace {
 struct ParamsGravity { float attr; float rad; uint32_t n; float pad; };
 struct ParamsPositions { float dt; float maxPos; float maxVel; uint32_t n; };
 struct ParamsKick { float dt; float maxVel; float attr; float rad; uint32_t n; };
-struct ParamsConserve { float attr; float rad; float targetEnergy; uint32_t n; uint32_t gw; float pad; };
+struct ParamsConserve { float attr; float rad; float targetEnergy; uint32_t n; uint32_t gw; float meanX; float meanY; };
 
 QString shaderDirPath()
 {
@@ -90,7 +90,7 @@ bool NBodySim2D::init(QRhi* rhi, QRhiCommandBuffer* cb, uint32_t num_points, flo
     m_pos = newStorage(buf_size);
     m_vel = newStorage(buf_size);
     m_acc = newStorage(buf_size);
-    m_pe_partial = newStorage(static_cast<quint32>(m_workgroups) * sizeof(float));
+    m_pe_partial = newStorage(static_cast<quint32>(m_workgroups) * 128 * sizeof(float));
     m_params_gravity = newUniform();
     m_params_positions = newUniform();
     m_params_kick = newUniform();
@@ -164,10 +164,14 @@ bool NBodySim2D::init(QRhi* rhi, QRhiCommandBuffer* cb, uint32_t num_points, flo
 
     double ke0 = 0.0;
     double pe0 = 0.0;
+    double px0 = 0.0;
+    double py0 = 0.0;
     for (uint32_t i = 0; i < num_points; ++i) {
         const double vx = velocities[2 * i];
         const double vy = velocities[2 * i + 1];
         ke0 += 0.5 * (vx * vx + vy * vy);
+        px0 += vx;
+        py0 += vy;
     }
     for (uint32_t i = 0; i < num_points; ++i) {
         for (uint32_t j = i + 1; j < num_points; ++j) {
@@ -178,7 +182,8 @@ bool NBodySim2D::init(QRhi* rhi, QRhiCommandBuffer* cb, uint32_t num_points, flo
                 pe0 -= static_cast<double>(attraction) / dist;
         }
     }
-    const ParamsConserve pcc{ attraction, radius, static_cast<float>(ke0 + pe0), num_points, static_cast<uint32_t>(m_workgroups), 0.0f };
+    const ParamsConserve pcc{ attraction, radius, static_cast<float>(ke0 + pe0), num_points,
+        static_cast<uint32_t>(m_workgroups) * 128, static_cast<float>(px0 / num_points), static_cast<float>(py0 / num_points) };
 
     QRhiResourceUpdateBatch* rub = rhi->nextResourceUpdateBatch();
     rub->uploadStaticBuffer(m_pos.get(), positions.data());
@@ -188,6 +193,12 @@ bool NBodySim2D::init(QRhi* rhi, QRhiCommandBuffer* cb, uint32_t num_points, flo
     rub->uploadStaticBuffer(m_params_kick.get(), 0, sizeof(pck), &pck);
     rub->uploadStaticBuffer(m_params_conserve.get(), 0, sizeof(pcc), &pcc);
     cb->resourceUpdate(rub);
+
+    cb->beginComputePass();
+    cb->setComputePipeline(m_pipe_gravity.get());
+    cb->setShaderResources(m_srb_gravity.get());
+    cb->dispatch(m_workgroups, 1, 1);
+    cb->endComputePass();
 
     return true;
 }
@@ -201,9 +212,7 @@ void NBodySim2D::step(QRhiCommandBuffer* cb)
         cb->dispatch(m_workgroups, 1, 1);
         cb->endComputePass();
     };
-    run(m_pipe_gravity.get(), m_srb_gravity.get());
     run(m_pipe_positions.get(), m_srb_positions.get());
-    run(m_pipe_gravity.get(), m_srb_gravity.get());
     run(m_pipe_kick.get(), m_srb_kick.get());
     cb->beginComputePass();
     cb->setComputePipeline(m_pipe_conserve.get());
