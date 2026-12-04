@@ -1,4 +1,6 @@
+#include <QApplication>
 #include <QMessageBox>
+#include <QStatusBar>
 #include "mainwindow.h"
 #include "ui_mainwindow.h"
 
@@ -11,56 +13,33 @@ MainWindow::MainWindow(QWidget* parent) :
 {
     m_ui->setupUi(this);
 
-    connect(m_ui->central_widget, &RhiSceneWidget::errorOccurred,
-        this, &MainWindow::sceneWidget_errorOccurred,
-        Qt::ConnectionType::QueuedConnection);
+    connect(m_ui->central_widget, &RhiSceneWidget::errorOccurred, this, &MainWindow::sceneWidget_errorOccurred, Qt::QueuedConnection);
+    connect(m_ui->central_widget, &RhiSceneWidget::simulationReady, this, &MainWindow::sceneWidget_simulationReady, Qt::QueuedConnection);
+    connect(m_rendering_timer, &QTimer::timeout, this, [this] {
+        m_ui->central_widget->update();
+        const double years = static_cast<double>(m_ui->central_widget->stepCount()) * TIME_STEP;
+        m_ui->status_bar->showMessage(QStringLiteral("%1 stars   t = %2 Myr   (mouse wheel: zoom)")
+                                          .arg(NUM_POINTS)
+                                          .arg(years * 1e-6, 0, 'f', 3));
+    });
 
-    connect(m_ui->central_widget, &RhiSceneWidget::simulationReady,
-        this, &MainWindow::sceneWidget_simulationReady,
-        Qt::ConnectionType::QueuedConnection);
-
-    connect(m_rendering_timer, &QTimer::timeout,
-        m_ui->central_widget, qOverload<>(&QWidget::update),
-        Qt::ConnectionType::QueuedConnection);
-
-    QString error_message;
-    const NBodyParams params{ ATTRACTION, RADIUS, TIME_STEP, MAX_DISTANCE, MAX_VELOCITY };
-    if (!m_ui->central_widget->configure(NUM_POINTS, params, MAX_START_DISTANCE, MAX_START_VELOCITY,
-            MAX_DISTANCE, error_message)) {
-        QMessageBox error_dialog(this);
-        error_dialog.setWindowTitle("Error");
-        error_dialog.setIcon(QMessageBox::Icon::Critical);
-        error_dialog.setText(error_message);
-        error_dialog.setModal(true);
-        error_dialog.setTextInteractionFlags(Qt::TextSelectableByMouse);
-        error_dialog.exec();
-        QApplication::quit();
-    }
+    const NBodyParams params{ ATTRACTION, SOFTENING, TIME_STEP, ITERATIONS };
+    m_ui->central_widget->configure(params, makeCluster(NUM_POINTS, CLUSTER_RADIUS, ATTRACTION, VIRIAL_RATIO, ROTATION, SEED), VIEW_RADIUS);
 }
 
 MainWindow::~MainWindow()
 {
-    delete m_rendering_timer;
     delete m_ui;
 }
 
 void MainWindow::sceneWidget_errorOccurred(const QString& error_message)
 {
-    QMessageBox error_dialog(this);
-    error_dialog.setWindowTitle("Vulkan error");
-    error_dialog.setIcon(QMessageBox::Icon::Critical);
-    error_dialog.setText(error_message);
-    error_dialog.setModal(true);
-    error_dialog.setTextInteractionFlags(Qt::TextSelectableByMouse);
-    error_dialog.exec();
+    m_rendering_timer->stop();
+    QMessageBox::critical(this, QStringLiteral("Vulkan error"), error_message);
     QApplication::quit();
 }
 
 void MainWindow::sceneWidget_simulationReady()
 {
-    m_rendering_timer->setSingleShot(false);
-    m_rendering_timer->setInterval(RENDER_UPDATE_TIME_MS);
-    m_rendering_timer->start();
-
-    m_ui->central_widget->setZoom(MAX_DISTANCE);
+    m_rendering_timer->start(RENDER_UPDATE_TIME_MS);
 }

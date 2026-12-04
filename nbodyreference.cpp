@@ -1,9 +1,13 @@
+#include <algorithm>
 #include <cmath>
+#include <numbers>
+#include <random>
 #include "nbodyreference.h"
+
+using namespace FixedPoint;
 
 namespace {
 
-// Neumaier compensated summation.
 struct CompensatedSum {
     double sum = 0.0;
     double comp = 0.0;
@@ -16,127 +20,144 @@ struct CompensatedSum {
     double value() const { return sum + comp; }
 };
 
-void clampSpeed(double& vx, double& vy, double max_vel)
+}
+
+NBodyState makeCluster(uint32_t n, double radius, double attraction, double virial_ratio, double rotation, uint32_t seed)
 {
-    const double s = std::hypot(vx, vy);
-    if (s > max_vel) {
-        vx *= max_vel / s;
-        vy *= max_vel / s;
+    NBodyState s;
+    s.pos.resize(2 * static_cast<size_t>(n));
+    s.vel.resize(2 * static_cast<size_t>(n));
+    std::mt19937_64 gen(seed);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    std::normal_distribution<double> normal(0.0, 1.0);
+
+    // Mean inverse distance of two points uniform in a disc of radius R: 16 / (3 pi R).
+    const double pe = -0.5 * attraction * n * (n - 1.0) * 16.0 / (3.0 * std::numbers::pi * radius);
+    const double sigma = std::sqrt(virial_ratio * std::fabs(pe) / n); // KE = n * sigma^2 in 2D
+    const double mass_total = attraction * n;
+
+    double mx = 0.0, my = 0.0, vx = 0.0, vy = 0.0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const double r = radius * std::sqrt(uni(gen));
+        const double phi = 2.0 * std::numbers::pi * uni(gen);
+        const double x = r * std::cos(phi);
+        const double y = r * std::sin(phi);
+        // Circular speed inside a uniform disc, approximated by that of the enclosed mass.
+        const double vc = std::sqrt(mass_total * (r * r) / (radius * radius) / std::max(r, 1e-3 * radius));
+        s.pos[2 * i] = x;
+        s.pos[2 * i + 1] = y;
+        s.vel[2 * i] = sigma * normal(gen) - rotation * vc * std::sin(phi);
+        s.vel[2 * i + 1] = sigma * normal(gen) + rotation * vc * std::cos(phi);
+        mx += x;
+        my += y;
+        vx += s.vel[2 * i];
+        vy += s.vel[2 * i + 1];
     }
+    for (uint32_t i = 0; i < n; ++i) {
+        s.pos[2 * i] -= mx / n;
+        s.pos[2 * i + 1] -= my / n;
+        s.vel[2 * i] -= vx / n;
+        s.vel[2 * i + 1] -= vy / n;
+    }
+    return s;
 }
 
-}
-
-NBodyInvariants computeInvariants(const std::vector<float>& pos, const std::vector<float>& vel, float attraction, float radius)
+double velocityQuantum(const NBodyState& state, const NBodyParams& params)
 {
-    const size_t n = pos.size() / 2;
-    CompensatedSum ke, pe, px, py;
+    double vmax = 0.0;
+    for (size_t i = 0; i < state.vel.size(); i += 2)
+        vmax = std::max(vmax, std::hypot(state.vel[i], state.vel[i + 1]));
+    // Speed a point gains falling from rest onto all the others at the softening length.
+    const double vfall = std::sqrt(2.0 * params.attraction * state.size() / params.softening);
+    const double scale = std::max({ vmax, vfall, 1e-300 });
+    return std::ldexp(1.0, static_cast<int>(std::ceil(std::log2(scale))) - 87);
+}
+
+std::vector<Vel128> toFixedPoint(const std::vector<double>& vel, double quantum)
+{
+    std::vector<Vel128> v(vel.size() / 2);
+    for (size_t i = 0; i < v.size(); ++i)
+        v[i] = pack(fromDouble(vel[2 * i], 1.0 / quantum), fromDouble(vel[2 * i + 1], 1.0 / quantum));
+    return v;
+}
+
+NBodyInvariants computeInvariants(const std::vector<double>& pos, const std::vector<Vel128>& vel, const NBodyParams& params, double quantum)
+{
+    const size_t n = vel.size();
+    const double eps2 = params.softening * params.softening;
+    CompensatedSum ke, pe, lz;
+    NBodyInvariants inv;
     for (size_t i = 0; i < n; ++i) {
-        const double vx = vel[2 * i];
-        const double vy = vel[2 * i + 1];
+        const i128 ix = unpackX(vel[i]);
+        const i128 iy = unpackY(vel[i]);
+        inv.px += ix;
+        inv.py += iy;
+        const double vx = toDouble(ix, quantum);
+        const double vy = toDouble(iy, quantum);
         ke.add(0.5 * (vx * vx + vy * vy));
-        px.add(vx);
-        py.add(vy);
-    }
-    for (size_t i = 0; i < n; ++i) {
-        const double xi = pos[2 * i];
-        const double yi = pos[2 * i + 1];
+        lz.add(pos[2 * i] * vy - pos[2 * i + 1] * vx);
         for (size_t j = i + 1; j < n; ++j) {
-            const double dist = std::hypot(pos[2 * j] - xi, pos[2 * j + 1] - yi);
-            if (dist > radius)
-                pe.add(-static_cast<double>(attraction) / dist);
+            const double dx = pos[2 * i] - pos[2 * j];
+            const double dy = pos[2 * i + 1] - pos[2 * j + 1];
+            pe.add(-params.attraction / std::sqrt(dx * dx + dy * dy + eps2));
         }
     }
-    return { ke.value(), pe.value(), px.value(), py.value() };
+    inv.kinetic = ke.value();
+    inv.potential = pe.value();
+    inv.angular = lz.value();
+    return inv;
 }
 
-NBodyReference::NBodyReference(const NBodyParams& params, const std::vector<float>& pos, const std::vector<float>& vel, bool conserve) :
+NBodyReference::NBodyReference(const NBodyParams& params, const NBodyState& state, double quantum) :
     m_params(params),
-    m_conserve(conserve),
-    m_n(static_cast<uint32_t>(pos.size() / 2)),
-    m_pos(pos.begin(), pos.end()),
-    m_vel(vel.begin(), vel.end()),
-    m_acc(pos.size(), 0.0)
+    m_quantum(quantum),
+    m_n(state.size()),
+    m_pos(state.pos),
+    m_vel(toFixedPoint(state.vel, quantum)),
+    m_acc(state.pos.size(), 0.0)
 {
-    const NBodyInvariants inv = computeInvariants(pos, vel, params.attraction, params.radius);
-    m_target_energy = inv.energy();
-    m_target_mean_x = inv.px / m_n;
-    m_target_mean_y = inv.py / m_n;
-    accelerations();
-}
-
-double NBodyReference::accelerations()
-{
-    const double attr = m_params.attraction;
-    CompensatedSum pe;
-    for (uint32_t i = 0; i < m_n; ++i) {
-        double ax = 0.0;
-        double ay = 0.0;
-        for (uint32_t j = 0; j < m_n; ++j) {
-            if (j == i)
-                continue;
-            const double dx = m_pos[2 * j] - m_pos[2 * i];
-            const double dy = m_pos[2 * j + 1] - m_pos[2 * i + 1];
-            const double dist = std::hypot(dx, dy);
-            if (dist > m_params.radius) {
-                const double f = attr / (dist * dist * dist);
-                ax += f * dx;
-                ay += f * dy;
-                pe.add(-0.5 * attr / dist);
-            }
-        }
-        m_acc[2 * i] = ax;
-        m_acc[2 * i + 1] = ay;
-    }
-    return pe.value();
 }
 
 void NBodyReference::step()
 {
     const double dt = m_params.time_step;
-    const double max_pos = m_params.max_pos;
-    for (uint32_t i = 0; i < m_n; ++i) {
-        double& x = m_pos[2 * i];
-        double& y = m_pos[2 * i + 1];
-        double& vx = m_vel[2 * i];
-        double& vy = m_vel[2 * i + 1];
-        vx += 0.5 * dt * m_acc[2 * i];
-        vy += 0.5 * dt * m_acc[2 * i + 1];
-        clampSpeed(vx, vy, m_params.max_vel);
-        x += dt * vx;
-        y += dt * vy;
-        if (x > max_pos) { x = max_pos; vx = -vx; }
-        if (x < -max_pos) { x = -max_pos; vx = -vx; }
-        if (y > max_pos) { y = max_pos; vy = -vy; }
-        if (y < -max_pos) { y = -max_pos; vy = -vy; }
-    }
+    const double eps2 = m_params.softening * m_params.softening;
+    const double c = -m_params.attraction * dt / m_quantum;
+    const size_t n = m_n;
 
-    const double pe = accelerations();
-    for (uint32_t i = 0; i < m_n; ++i) {
-        m_vel[2 * i] += 0.5 * dt * m_acc[2 * i];
-        m_vel[2 * i + 1] += 0.5 * dt * m_acc[2 * i + 1];
-        clampSpeed(m_vel[2 * i], m_vel[2 * i + 1], m_params.max_vel);
-    }
+    std::vector<double> guess(2 * n), next(2 * n);
+    std::vector<Vel128> vnew(n);
+    for (size_t i = 0; i < n; ++i)
+        for (int k = 0; k < 2; ++k)
+            guess[2 * i + k] = m_pos[2 * i + k] + dt * toDouble(k == 0 ? unpackX(m_vel[i]) : unpackY(m_vel[i]), m_quantum)
+                + 0.5 * dt * dt * m_acc[2 * i + k];
 
-    if (!m_conserve)
-        return;
-
-    CompensatedSum sx, sy, k;
-    for (uint32_t i = 0; i < m_n; ++i) {
-        const double vx = m_vel[2 * i];
-        const double vy = m_vel[2 * i + 1];
-        sx.add(vx);
-        sy.add(vy);
-        k.add(0.5 * (vx * vx + vy * vy));
+    for (uint32_t it = 0; it < m_params.iterations; ++it) {
+        for (size_t i = 0; i < n; ++i) {
+            i128 ax = 0, ay = 0;
+            for (size_t j = 0; j < n; ++j) {
+                const double dx = m_pos[2 * i] - m_pos[2 * j];
+                const double dy = m_pos[2 * i + 1] - m_pos[2 * j + 1];
+                const double dnx = guess[2 * i] - guess[2 * j];
+                const double dny = guess[2 * i + 1] - guess[2 * j + 1];
+                const double s = std::sqrt(dx * dx + dy * dy + eps2);
+                const double sn = std::sqrt(dnx * dnx + dny * dny + eps2);
+                const double w = c / ((s + sn) * s * sn);
+                // Each pair impulse rounded half-to-even to whole quanta, as the GPU's exact two-level sums do.
+                ax += fromDouble(std::nearbyint(w * (dx + dnx)), 1.0);
+                ay += fromDouble(std::nearbyint(w * (dy + dny)), 1.0);
+            }
+            const i128 vx = unpackX(m_vel[i]), vy = unpackY(m_vel[i]);
+            vnew[i] = pack(vx + ax, vy + ay);
+            next[2 * i] = m_pos[2 * i] + dt * (0.5 * toDouble(vx + vx + ax, m_quantum));
+            next[2 * i + 1] = m_pos[2 * i + 1] + dt * (0.5 * toDouble(vy + vy + ay, m_quantum));
+        }
+        std::swap(guess, next);
     }
-    const double mx = sx.value() / m_n;
-    const double my = sy.value() / m_n;
-    const double ke_rel = k.value() - 0.5 * m_n * (mx * mx + my * my);
-    const double target_ke_rel = m_target_energy - pe
-        - 0.5 * m_n * (m_target_mean_x * m_target_mean_x + m_target_mean_y * m_target_mean_y);
-    const double s = (ke_rel > 0.0 && target_ke_rel > 0.0) ? std::sqrt(target_ke_rel / ke_rel) : 1.0;
-    for (uint32_t i = 0; i < m_n; ++i) {
-        m_vel[2 * i] = m_target_mean_x + (m_vel[2 * i] - mx) * s;
-        m_vel[2 * i + 1] = m_target_mean_y + (m_vel[2 * i + 1] - my) * s;
+    for (size_t i = 0; i < n; ++i) {
+        m_acc[2 * i] = toDouble(unpackX(vnew[i]) - unpackX(m_vel[i]), m_quantum) / dt;
+        m_acc[2 * i + 1] = toDouble(unpackY(vnew[i]) - unpackY(m_vel[i]), m_quantum) / dt;
     }
+    m_pos = guess;
+    m_vel = vnew;
 }

@@ -3,48 +3,61 @@
 
 #include <cstdint>
 #include <vector>
+#include "fixedpoint.h"
 
+// Parameters of the energy- and momentum-conserving integrator (all points have equal mass).
 struct NBodyParams {
-    float attraction = 0.0f; // G * M per point mass
-    float radius = 0.0f;     // pairs closer than this exert no force (cut-off)
-    float time_step = 0.0f;
-    float max_pos = 0.0f;    // reflective walls at +-max_pos
-    float max_vel = 0.0f;    // speed clamp
+    double attraction = 0.0;  // G * mass of one point
+    double softening = 0.0;   // Plummer softening length (> 0)
+    double time_step = 0.0;
+    uint32_t iterations = 8;  // maximum fixed-point iterations of the implicit step
+};
+
+// Interleaved (x, y) positions and velocities, double precision.
+struct NBodyState {
+    std::vector<double> pos;
+    std::vector<double> vel;
+    uint32_t size() const { return static_cast<uint32_t>(pos.size() / 2); }
 };
 
 struct NBodyInvariants {
     double kinetic = 0.0;
     double potential = 0.0;
-    double px = 0.0;
-    double py = 0.0;
+    double angular = 0.0; // z component of the angular momentum
+    i128 px = 0;          // momentum in fixed-point units: exact
+    i128 py = 0;
     double energy() const { return kinetic + potential; }
 };
 
-// Double-precision CPU evaluation of the conserved quantities for interleaved (x, y) arrays.
-// O(N^2) in the potential energy. Uses Neumaier-compensated sums.
-NBodyInvariants computeInvariants(const std::vector<float>& pos, const std::vector<float>& vel, float attraction, float radius);
+// A 2D star cluster: points uniform in a disc of the given radius, Gaussian velocities scaled so that
+// kinetic energy = virial_ratio * |potential energy| (estimated analytically), zero mean velocity,
+// plus a solid-body rotation with the given fraction of the circular speed.
+NBodyState makeCluster(uint32_t n, double radius, double attraction, double virial_ratio, double rotation, uint32_t seed);
 
-// Double-precision CPU mirror of the GPU integrator (positions -> kick -> optional conserve).
-// Meant for checking the GPU results at small N.
+// The velocity represented by one unit of the 128-bit fixed point: a power of two leaving 87 fraction
+// bits below the scale of the problem's speeds and 40 bits of headroom above it.
+double velocityQuantum(const NBodyState& state, const NBodyParams& params);
+
+// Conserved quantities in double precision with compensated sums (O(N^2), for checks).
+NBodyInvariants computeInvariants(const std::vector<double>& pos, const std::vector<Vel128>& vel, const NBodyParams& params, double quantum);
+
+// Double-precision, single-threaded CPU mirror of the GPU integrator, for checking it at small N.
 class NBodyReference {
 public:
-    NBodyReference(const NBodyParams& params, const std::vector<float>& pos, const std::vector<float>& vel, bool conserve);
+    NBodyReference(const NBodyParams& params, const NBodyState& state, double quantum);
     void step();
     const std::vector<double>& positions() const { return m_pos; }
-    const std::vector<double>& velocities() const { return m_vel; }
+    const std::vector<Vel128>& velocities() const { return m_vel; }
 
 private:
-    double accelerations(); // fills m_acc from m_pos, returns potential energy
-
     NBodyParams m_params;
-    bool m_conserve;
+    double m_quantum;
     uint32_t m_n;
     std::vector<double> m_pos;
-    std::vector<double> m_vel;
+    std::vector<Vel128> m_vel;
     std::vector<double> m_acc;
-    double m_target_energy = 0.0;
-    double m_target_mean_x = 0.0;
-    double m_target_mean_y = 0.0;
 };
+
+std::vector<Vel128> toFixedPoint(const std::vector<double>& vel, double quantum);
 
 #endif // NBODYREFERENCE_H

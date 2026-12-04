@@ -1,5 +1,7 @@
-#include <rhi/qshader.h>
+#include <QWheelEvent>
 #include <rhi/qrhi.h>
+#include <rhi/qshader.h>
+#include <cmath>
 #include "rhiscenewidget.h"
 #include "nbodysim2d.h"
 #include "shaderloader.h"
@@ -15,26 +17,19 @@ RhiSceneWidget::~RhiSceneWidget()
     releaseResources();
 }
 
-bool RhiSceneWidget::configure(uint32_t num_points, const NBodyParams& params, float max_start_pos, float max_start_vel,
-    float zoom, QString& error_message)
+void RhiSceneWidget::configure(const NBodyParams& params, const NBodyState& state, double view_radius)
 {
-    if (num_points == 0) {
-        error_message = QStringLiteral("Number of points must be positive.");
-        return false;
-    }
-    m_num_points = num_points;
     m_params = params;
-    m_max_start_pos = max_start_pos;
-    m_max_start_vel = max_start_vel;
-    m_zoom = zoom;
+    m_state = state;
+    m_view_radius = view_radius;
     m_configured = true;
     update();
-    return true;
 }
 
-void RhiSceneWidget::setZoom(float zoom)
+void RhiSceneWidget::wheelEvent(QWheelEvent* event)
 {
-    m_zoom = zoom;
+    m_view_radius *= std::pow(0.999, event->angleDelta().y());
+    event->accept();
 }
 
 void RhiSceneWidget::initialize(QRhiCommandBuffer* cb)
@@ -43,20 +38,17 @@ void RhiSceneWidget::initialize(QRhiCommandBuffer* cb)
         releaseResources();
         m_rhi = rhi();
     }
-
     if (!m_configured || m_sim)
         return;
 
     m_sim = std::make_unique<NBodySim2D>();
-    QString sim_error;
-    if (!m_sim->init(m_rhi, cb, m_params,
-            NBodySim2D::generateRandomLocations(m_num_points, m_max_start_pos),
-            NBodySim2D::generateRandomLocations(m_num_points, m_max_start_vel), sim_error)) {
-        emit errorOccurred(sim_error);
+    QString error;
+    if (!m_sim->init(m_rhi, cb, m_params, m_state, error)) {
+        emit errorOccurred(error);
         return;
     }
 
-    m_ubuf.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer, 64));
+    m_ubuf.reset(m_rhi->newBuffer(QRhiBuffer::Dynamic, QRhiBuffer::UniformBuffer, 32));
     if (!m_ubuf->create()) {
         emit errorOccurred(QStringLiteral("Cannot create uniform buffer."));
         return;
@@ -64,7 +56,7 @@ void RhiSceneWidget::initialize(QRhiCommandBuffer* cb)
 
     m_srb.reset(m_rhi->newShaderResourceBindings());
     m_srb->setBindings({
-        QRhiShaderResourceBinding::bufferLoad(0, QRhiShaderResourceBinding::VertexStage, m_sim->positionBuffer()),
+        QRhiShaderResourceBinding::bufferLoad(0, QRhiShaderResourceBinding::VertexStage, m_sim->renderBuffer()),
         QRhiShaderResourceBinding::uniformBuffer(1, QRhiShaderResourceBinding::VertexStage, m_ubuf.get()),
     });
     if (!m_srb->create()) {
@@ -72,23 +64,22 @@ void RhiSceneWidget::initialize(QRhiCommandBuffer* cb)
         return;
     }
 
-    QString shader_error;
-    const QShader vs = loadSpirvShader(QStringLiteral("points_vert.spv"), QShader::VertexStage, shader_error);
-    if (!vs.isValid()) {
-        emit errorOccurred(shader_error);
-        return;
-    }
-    const QShader fs = loadSpirvShader(QStringLiteral("points_frag.spv"), QShader::FragmentStage, shader_error);
-    if (!fs.isValid()) {
-        emit errorOccurred(shader_error);
+    const QShader vs = loadSpirvShader(QStringLiteral("points_vert.spv"), QShader::VertexStage, error);
+    const QShader fs = vs.isValid() ? loadSpirvShader(QStringLiteral("points_frag.spv"), QShader::FragmentStage, error) : QShader();
+    if (!vs.isValid() || !fs.isValid()) {
+        emit errorOccurred(error);
         return;
     }
 
     m_pipeline.reset(m_rhi->newGraphicsPipeline());
-    m_pipeline->setShaderStages({
-        { QRhiShaderStage::Vertex, vs },
-        { QRhiShaderStage::Fragment, fs },
-    });
+    QRhiGraphicsPipeline::TargetBlend blend; // additive, so dense regions glow
+    blend.enable = true;
+    blend.srcColor = QRhiGraphicsPipeline::One;
+    blend.dstColor = QRhiGraphicsPipeline::One;
+    blend.srcAlpha = QRhiGraphicsPipeline::One;
+    blend.dstAlpha = QRhiGraphicsPipeline::One;
+    m_pipeline->setTargetBlends({ blend });
+    m_pipeline->setShaderStages({ { QRhiShaderStage::Vertex, vs }, { QRhiShaderStage::Fragment, fs } });
     m_pipeline->setVertexInputLayout(QRhiVertexInputLayout());
     m_pipeline->setShaderResourceBindings(m_srb.get());
     m_pipeline->setRenderPassDescriptor(renderTarget()->renderPassDescriptor());
@@ -106,13 +97,15 @@ void RhiSceneWidget::render(QRhiCommandBuffer* cb)
         return;
 
     m_sim->step(cb);
+    ++m_steps;
 
     QRhiResourceUpdateBatch* rub = m_rhi->nextResourceUpdateBatch();
     const QSize out = colorTexture()->pixelSize();
     const float w = static_cast<float>(out.width());
     const float h = static_cast<float>(out.height());
-    const float x_scale = w > h ? h / w / m_zoom : 1.0f / m_zoom;
-    const float y_scale = h > w ? w / h / m_zoom : 1.0f / m_zoom;
+    const float r = static_cast<float>(m_view_radius);
+    const float x_scale = w > h ? h / w / r : 1.0f / r;
+    const float y_scale = h > w ? w / h / r : 1.0f / r;
     const float ubo[6] = { x_scale, y_scale, 2.0f / w, 2.0f / h, 2.0f, 0.0f };
     rub->updateDynamicBuffer(m_ubuf.get(), 0, sizeof(ubo), ubo);
 
@@ -120,7 +113,7 @@ void RhiSceneWidget::render(QRhiCommandBuffer* cb)
     cb->setGraphicsPipeline(m_pipeline.get());
     cb->setViewport(QRhiViewport(0.0f, 0.0f, w, h));
     cb->setShaderResources(m_srb.get());
-    cb->draw(6u * m_num_points);
+    cb->draw(6u * m_sim->numPoints());
     cb->endPass();
 }
 

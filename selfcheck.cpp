@@ -1,85 +1,165 @@
 #include <QCommandLineParser>
 #include <QElapsedTimer>
+#include <QFile>
+#include <QTextStream>
 #include <QVersionNumber>
 #include <QVulkanInstance>
+#include <rhi/qrhi.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
-#include <random>
-#include <rhi/qrhi.h>
 #include "nbodysim2d.h"
 #include "selfcheck.h"
 #include "simconfig.h"
+
+using namespace FixedPoint;
 
 namespace {
 
 struct Scenario {
     NBodyParams params;
-    float max_start_pos = 0.0f;
-    float max_start_vel = 0.0f;
+    NBodyState state;
 };
 
-// "app": the GUI's constants. Gravity is negligible there (free-fall time ~1e11 years), so this
-// mostly exercises the drift, walls and bookkeeping.
-Scenario appScenario()
+// "cluster": dimensionless units, G * M_total = 1, radius 1, crossing time ~1.
+Scenario clusterScenario(uint32_t n, uint32_t seed, double dt, uint32_t iterations)
+{
+    const double g = 1.0 / n;
+    return { { g, 0.01, dt > 0.0 ? dt : 1e-3, iterations }, makeCluster(n, 1.0, g, 0.3, 0.3, seed) };
+}
+
+// "app": the GUI's star cluster in light years, years and solar masses.
+Scenario appScenario(uint32_t n, uint32_t seed, double dt, uint32_t iterations)
 {
     using namespace SimConfig;
-    return { { ATTRACTION, RADIUS, TIME_STEP, MAX_DISTANCE, MAX_VELOCITY }, MAX_START_DISTANCE, MAX_START_VELOCITY };
+    return { { ATTRACTION, SOFTENING, dt > 0.0 ? dt : TIME_STEP, iterations },
+        makeCluster(n, CLUSTER_RADIUS, ATTRACTION, VIRIAL_RATIO, ROTATION, seed) };
 }
 
-// "bound": a gravity-dominated cluster in dimensionless units, G*M = 1/N, so the potential energy is
-// O(N) and the dynamical time is O(1). Sub-virial start, so the cluster contracts.
-Scenario boundScenario(uint32_t n)
-{
-    return { { 1.0f / static_cast<float>(n), 0.01f, 0.001f, 4.0f, 100.0f }, 1.0f, 0.5f };
-}
-
-std::vector<float> uniform(std::mt19937& gen, uint32_t n, float max_value)
-{
-    std::uniform_real_distribution<float> dist(-max_value, max_value);
-    std::vector<float> v(static_cast<size_t>(n) * 2);
-    std::generate(v.begin(), v.end(), [&] { return dist(gen); });
-    return v;
-}
-
-bool readBack(QRhi* rhi, const NBodySim2D& sim, std::vector<float>& pos, std::vector<float>& vel)
+template <typename T>
+bool readBack(QRhi* rhi, QRhiBuffer* buf, std::vector<T>& out, size_t count)
 {
     QRhiCommandBuffer* cb = nullptr;
     if (rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess)
         return false;
-    QRhiReadbackResult rp, rv;
+    QRhiReadbackResult r;
     QRhiResourceUpdateBatch* rub = rhi->nextResourceUpdateBatch();
-    const quint32 size = sim.numPoints() * 2 * sizeof(float);
-    rub->readBackBuffer(sim.positionBuffer(), 0, size, &rp);
-    rub->readBackBuffer(sim.velocityBuffer(), 0, size, &rv);
+    const quint32 size = static_cast<quint32>(count * sizeof(T));
+    rub->readBackBuffer(buf, 0, size, &r);
     cb->resourceUpdate(rub);
-    if (rhi->endOffscreenFrame() != QRhi::FrameOpSuccess) // waits for the GPU
+    if (rhi->endOffscreenFrame() != QRhi::FrameOpSuccess || r.data.size() != static_cast<qsizetype>(size))
         return false;
-    if (rp.data.size() != static_cast<qsizetype>(size) || rv.data.size() != static_cast<qsizetype>(size))
-        return false;
-    pos.resize(sim.numPoints() * 2);
-    vel.resize(sim.numPoints() * 2);
-    std::memcpy(pos.data(), rp.data.constData(), size);
-    std::memcpy(vel.data(), rv.data.constData(), size);
+    out.resize(count);
+    std::memcpy(out.data(), r.data.constData(), size);
     return true;
 }
 
-double maxDeviation(const std::vector<float>& gpu, const std::vector<double>& ref)
+struct GpuInvariants {
+    double kinetic = 0.0, potential = 0.0, angular = 0.0;
+    i128 px = 0, py = 0;
+    double energy() const { return kinetic + potential; }
+};
+
+struct Neumaier {
+    double s = 0.0, c = 0.0;
+    void add(double x)
+    {
+        const double t = s + x;
+        c += std::fabs(s) >= std::fabs(x) ? (s - t) + x : (x - t) + s;
+        s = t;
+    }
+    double value() const { return s + c; }
+};
+
+// Energy and angular momentum from the GPU diagnostics pass (double, compensated); momentum exact,
+// summed in 128-bit integers from the fixed-point velocities.
+bool measure(QRhi* rhi, NBodySim2D& sim, GpuInvariants& inv, std::vector<Vel128>* vel_out = nullptr)
 {
-    double m = 0.0;
-    for (size_t i = 0; i < gpu.size(); ++i)
-        m = std::max(m, std::fabs(gpu[i] - ref[i]));
-    return m;
+    QRhiCommandBuffer* cb = nullptr;
+    if (rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess)
+        return false;
+    sim.diagnostics(cb);
+    rhi->endOffscreenFrame();
+    const size_t n = sim.numPoints();
+    std::vector<double> diag;
+    std::vector<Vel128> vel;
+    if (!readBack(rhi, sim.diagnosticsBuffer(), diag, 4 * n) || !readBack(rhi, sim.velocityBuffer(), vel, n))
+        return false;
+    Neumaier ke, pe, lz;
+    inv = {};
+    for (size_t i = 0; i < n; ++i) {
+        ke.add(diag[4 * i]);
+        pe.add(diag[4 * i + 1]);
+        lz.add(diag[4 * i + 2]);
+        inv.px += unpackX(vel[i]);
+        inv.py += unpackY(vel[i]);
+    }
+    inv.kinetic = ke.value();
+    inv.potential = pe.value();
+    inv.angular = lz.value();
+    if (vel_out)
+        *vel_out = std::move(vel);
+    return true;
 }
 
-double sumSpeed(const std::vector<float>& vel)
+bool runSteps(QRhi* rhi, NBodySim2D& sim, uint32_t count, double& ms_per_step)
 {
-    double s = 0.0;
-    for (size_t i = 0; i < vel.size(); i += 2)
-        s += std::hypot(static_cast<double>(vel[i]), static_cast<double>(vel[i + 1]));
-    return s;
+    QElapsedTimer timer;
+    timer.start();
+    // Keep each command buffer to a bounded amount of work.
+    const uint64_t pairs = static_cast<uint64_t>(sim.numPoints()) * sim.numPoints() * sim.params().iterations;
+    const uint32_t per_frame = static_cast<uint32_t>(std::clamp<uint64_t>(2'000'000'000ull / std::max<uint64_t>(pairs, 1), 1, 64));
+    for (uint32_t done = 0; done < count;) {
+        QRhiCommandBuffer* cb = nullptr;
+        if (rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess)
+            return false;
+        const uint32_t batch = std::min(per_frame, count - done);
+        for (uint32_t s = 0; s < batch; ++s)
+            sim.step(cb);
+        if (rhi->endOffscreenFrame() != QRhi::FrameOpSuccess)
+            return false;
+        done += batch;
+    }
+    ms_per_step = static_cast<double>(timer.nsecsElapsed()) * 1e-6 / std::max(count, 1u);
+    return true;
+}
+
+// Iterations the last step needed: the first one that moved nothing, or all of them (not converged: -1).
+int iterationsUsed(QRhi* rhi, NBodySim2D& sim)
+{
+    std::vector<uint32_t> flags;
+    if (!readBack(rhi, sim.flagsBuffer(), flags, NBodySim2D::NUM_FLAGS))
+        return -2;
+    if (flags[NBodySim2D::OVERFLOW_FLAG] != 0)
+        return -3;
+    for (uint32_t k = 0; k < sim.params().iterations; ++k)
+        if (flags[k] == 0)
+            return static_cast<int>(k) + 1;
+    return -1;
+}
+
+double maxResidual(QRhi* rhi, NBodySim2D& sim)
+{
+    std::vector<double> r;
+    if (!readBack(rhi, sim.residualBuffer(), r, sim.numPoints()))
+        return NAN;
+    return *std::max_element(r.begin(), r.end());
+}
+
+QString i128String(i128 v)
+{
+    if (v == 0)
+        return QStringLiteral("0");
+    const bool neg = v < 0;
+    unsigned __int128 m = neg ? static_cast<unsigned __int128>(-v) : static_cast<unsigned __int128>(v);
+    QString s;
+    while (m) {
+        s.prepend(QChar(u'0' + static_cast<int>(m % 10)));
+        m /= 10;
+    }
+    return neg ? QLatin1Char('-') + s : s;
 }
 
 }
@@ -87,32 +167,37 @@ double sumSpeed(const std::vector<float>& vel)
 int runSelfCheck(const QStringList& arguments)
 {
     QCommandLineParser parser;
-    parser.setApplicationDescription(QStringLiteral("Headless check of the Vulkan N-body simulation."));
+    parser.setApplicationDescription(QStringLiteral("Headless measurement of the Vulkan N-body simulation (run under xvfb-run without a display)."));
     parser.addHelpOption();
     parser.addOptions({
         { QStringLiteral("check"), QStringLiteral("Run this check instead of the GUI.") },
-        { QStringLiteral("scenario"), QStringLiteral("bound (gravity-dominated, default) or app (the GUI's constants)."), QStringLiteral("name"), QStringLiteral("bound") },
-        { QStringLiteral("points"), QStringLiteral("Number of point masses (default 1000)."), QStringLiteral("n"), QStringLiteral("1000") },
+        { QStringLiteral("scenario"), QStringLiteral("cluster (dimensionless, default) or app (the GUI's star cluster)."), QStringLiteral("name"), QStringLiteral("cluster") },
+        { QStringLiteral("points"), QStringLiteral("Number of point masses (default 1024)."), QStringLiteral("n"), QStringLiteral("1024") },
         { QStringLiteral("steps"), QStringLiteral("Number of steps (default 200)."), QStringLiteral("n"), QStringLiteral("200") },
-        { QStringLiteral("reports"), QStringLiteral("Number of read-backs during the run (default 10)."), QStringLiteral("n"), QStringLiteral("10") },
+        { QStringLiteral("reports"), QStringLiteral("Number of measurements during the run (default 10)."), QStringLiteral("n"), QStringLiteral("10") },
+        { QStringLiteral("iterations"), QStringLiteral("Maximum fixed-point iterations per step; the GPU stops early at an exact fixed point (default 8)."), QStringLiteral("n"), QStringLiteral("8") },
+        { QStringLiteral("dt"), QStringLiteral("Time step (default: the scenario's)."), QStringLiteral("t"), QStringLiteral("0") },
         { QStringLiteral("seed"), QStringLiteral("Seed of the initial conditions (default 1)."), QStringLiteral("n"), QStringLiteral("1") },
-        { QStringLiteral("no-conserve"), QStringLiteral("Skip the energy/momentum projection: report the raw integrator's drift (not pass/fail).") },
-        { QStringLiteral("no-reference"), QStringLiteral("Skip the CPU double-precision reference run (on by default up to 4096 points).") },
+        { QStringLiteral("reference"), QStringLiteral("CPU double-precision reference run: auto (up to 2048 points), on, off."), QStringLiteral("mode"), QStringLiteral("auto") },
+        { QStringLiteral("time-reverse"), QStringLiteral("After the run, reverse all velocities, run as many steps back and compare with the start.") },
+        { QStringLiteral("csv"), QStringLiteral("Write the measurements to this CSV file."), QStringLiteral("file") },
+        { QStringLiteral("bench"), QStringLiteral("Only time the steps for each of these comma-separated point counts."), QStringLiteral("list") },
     });
     parser.process(arguments);
 
     const QString scenario_name = parser.value(QStringLiteral("scenario"));
-    const uint32_t n = parser.value(QStringLiteral("points")).toUInt();
     const uint32_t steps = parser.value(QStringLiteral("steps")).toUInt();
-    const uint32_t reports = std::max(1u, std::min(parser.value(QStringLiteral("reports")).toUInt(), std::max(1u, steps)));
+    const uint32_t reports = std::clamp(parser.value(QStringLiteral("reports")).toUInt(), 1u, std::max(1u, steps));
+    const uint32_t iterations = parser.value(QStringLiteral("iterations")).toUInt();
+    const double dt = parser.value(QStringLiteral("dt")).toDouble();
     const uint32_t seed = parser.value(QStringLiteral("seed")).toUInt();
-    const bool conserve = !parser.isSet(QStringLiteral("no-conserve"));
-    const bool reference = !parser.isSet(QStringLiteral("no-reference")) && n <= 4096;
-    if (n == 0 || steps == 0 || (scenario_name != QLatin1String("bound") && scenario_name != QLatin1String("app"))) {
+    if (steps == 0 || iterations == 0 || (scenario_name != QLatin1String("cluster") && scenario_name != QLatin1String("app"))) {
         std::fprintf(stderr, "Invalid arguments; see --check --help.\n");
         return 2;
     }
-    const Scenario sc = scenario_name == QLatin1String("app") ? appScenario() : boundScenario(n);
+    auto makeScenario = [&](uint32_t n) {
+        return scenario_name == QLatin1String("app") ? appScenario(n, seed, dt, iterations) : clusterScenario(n, seed, dt, iterations);
+    };
 
     QVulkanInstance inst;
     inst.setApiVersion(QVersionNumber(1, 2));
@@ -128,88 +213,199 @@ int runSelfCheck(const QStringList& arguments)
         std::fprintf(stderr, "Cannot create a Vulkan QRhi.\n");
         return 2;
     }
+    std::printf("device     %s\n", rhi->driverInfo().deviceName.constData());
 
-    std::mt19937 gen(seed);
-    const std::vector<float> pos0 = uniform(gen, n, sc.max_start_pos);
-    const std::vector<float> vel0 = uniform(gen, n, sc.max_start_vel);
-    const NBodyInvariants inv0 = computeInvariants(pos0, vel0, sc.params.attraction, sc.params.radius);
-    const double speed0 = sumSpeed(vel0);
+    auto initSim = [&](NBodySim2D& sim, const Scenario& sc) {
+        QRhiCommandBuffer* cb = nullptr;
+        QString error;
+        if (rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess)
+            return false;
+        const bool ok = sim.init(rhi.get(), cb, sc.params, sc.state, error);
+        rhi->endOffscreenFrame();
+        if (!ok)
+            std::fprintf(stderr, "%s\n", qPrintable(error));
+        return ok;
+    };
 
-    std::printf("device    %s\n", rhi->driverInfo().deviceName.constData());
-    std::printf("scenario  %s, N=%u, steps=%u, seed=%u, conserve=%s, reference=%s\n", qPrintable(scenario_name), n, steps, seed,
-        conserve ? "on" : "off", reference ? "on" : "off");
-    std::printf("initial   E=%.9e (KE=%.6e, PE=%.6e), P=(%.6e, %.6e)\n", inv0.energy(), inv0.kinetic, inv0.potential, inv0.px, inv0.py);
+    if (parser.isSet(QStringLiteral("bench"))) {
+        std::printf("scenario   %s, %u iterations/step, %u timed steps per size\n\n", qPrintable(scenario_name), iterations, steps);
+        std::printf("%10s %14s %18s\n", "N", "ms/step", "pair evals/s");
+        for (const QString& item : parser.value(QStringLiteral("bench")).split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+            const uint32_t n = item.toUInt();
+            NBodySim2D sim;
+            if (n == 0 || !initSim(sim, makeScenario(n)))
+                return 2;
+            double ms = 0.0;
+            if (!runSteps(rhi.get(), sim, 1, ms) || !runSteps(rhi.get(), sim, steps, ms)) // first step warms up
+                return 2;
+            const double pairs = static_cast<double>(n) * n * iterations;
+            std::printf("%10u %14.3f %18.4e\n", n, ms, pairs / (ms * 1e-3));
+            std::fflush(stdout);
+        }
+        return 0;
+    }
 
-    NBodySim2D sim;
-    sim.setConserve(conserve);
-    QRhiCommandBuffer* cb = nullptr;
-    QString error;
-    if (rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess) {
-        std::fprintf(stderr, "Cannot begin an offscreen frame.\n");
+    const uint32_t n = parser.value(QStringLiteral("points")).toUInt();
+    if (n < 2) {
+        std::fprintf(stderr, "Need at least 2 points.\n");
         return 2;
     }
-    const bool init_ok = sim.init(rhi.get(), cb, sc.params, pos0, vel0, error);
-    rhi->endOffscreenFrame();
-    if (!init_ok) {
-        std::fprintf(stderr, "%s\n", qPrintable(error));
+    const QString ref_mode = parser.value(QStringLiteral("reference"));
+    const bool reference = ref_mode == QLatin1String("on") || (ref_mode == QLatin1String("auto") && n <= 2048);
+    const Scenario sc = makeScenario(n);
+
+    NBodySim2D sim;
+    if (!initSim(sim, sc))
         return 2;
+    const double quantum = sim.velocityQuantum();
+    std::printf("scenario   %s, N=%u, dt=%g, steps=%u, iterations=%u, softening=%g, seed=%u\n", qPrintable(scenario_name), n,
+        sc.params.time_step, steps, iterations, sc.params.softening, seed);
+    std::printf("velocity   128-bit fixed point, quantum 2^%d\n", std::ilogb(quantum));
+
+    GpuInvariants inv0;
+    if (!measure(rhi.get(), sim, inv0))
+        return 2;
+    std::printf("initial    E=%.17e  (KE=%.6e, PE=%.6e)  Lz=%.6e  P=(%s, %s) quanta\n", inv0.energy(), inv0.kinetic, inv0.potential,
+        inv0.angular, qPrintable(i128String(inv0.px)), qPrintable(i128String(inv0.py)));
+    {
+        const NBodyInvariants cpu = computeInvariants(sc.state.pos, toFixedPoint(sc.state.vel, quantum), sc.params, quantum);
+        std::printf("           CPU double: E=%.17e  (GPU-CPU)/|E| = %.3e\n", cpu.energy(), (inv0.energy() - cpu.energy()) / std::fabs(cpu.energy()));
     }
 
     std::unique_ptr<NBodyReference> ref;
     if (reference)
-        ref = std::make_unique<NBodyReference>(sc.params, pos0, vel0, conserve);
+        ref = std::make_unique<NBodyReference>(sc.params, sc.state, quantum);
 
-    // Tolerances for the float32 GPU state, evaluated in double on the CPU.
-    constexpr double ENERGY_TOL = 1e-5; // |E - E0| / |E0|, with the projection on
-    constexpr double MOMENTUM_TOL = 1e-5; // |P - P0| / sum|v0|, with the projection on
-    constexpr double REFERENCE_TOL = 1e-4; // max |x_gpu - x_ref| / max_start_pos, first read-back only
-    const double energy_scale = std::max(std::fabs(inv0.energy()), 1e-300);
-
-    std::printf("\n%8s %14s %14s %14s %12s\n", "step", "dE/|E0|", "|dP|/sum|v0|", "max|dx|/L", "ms/step");
-    bool pass = true;
-    uint32_t done = 0;
-    std::vector<float> pos, vel;
-    for (uint32_t r = 1; r <= reports; ++r) {
-        const uint32_t target = static_cast<uint32_t>(static_cast<uint64_t>(steps) * r / reports);
-        QElapsedTimer timer;
-        timer.start();
-        if (rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess) {
-            std::fprintf(stderr, "Cannot begin an offscreen frame.\n");
+    std::unique_ptr<QFile> csv_file;
+    std::unique_ptr<QTextStream> csv;
+    if (parser.isSet(QStringLiteral("csv"))) {
+        csv_file = std::make_unique<QFile>(parser.value(QStringLiteral("csv")));
+        if (!csv_file->open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            std::fprintf(stderr, "Cannot write %s\n", qPrintable(csv_file->fileName()));
             return 2;
         }
-        for (uint32_t s = done; s < target; ++s)
-            sim.step(cb);
-        rhi->endOffscreenFrame(); // waits for the GPU
-        const double ms_per_step = static_cast<double>(timer.nsecsElapsed()) * 1e-6 / std::max(1u, target - done);
-        if (ref)
-            for (uint32_t s = done; s < target; ++s)
-                ref->step();
-        done = target;
-
-        if (!readBack(rhi.get(), sim, pos, vel)) {
-            std::fprintf(stderr, "Read-back failed.\n");
-            return 2;
-        }
-        const NBodyInvariants inv = computeInvariants(pos, vel, sc.params.attraction, sc.params.radius);
-        const double de = (inv.energy() - inv0.energy()) / energy_scale;
-        const double dp = std::hypot(inv.px - inv0.px, inv.py - inv0.py) / speed0;
-        const double dx = ref ? maxDeviation(pos, ref->positions()) / sc.max_start_pos : 0.0;
-        const bool finite = std::isfinite(de) && std::isfinite(dp);
-
-        char dx_text[32] = "-";
-        if (ref)
-            std::snprintf(dx_text, sizeof(dx_text), "%.3e", dx);
-        std::printf("%8u %14.3e %14.3e %14s %12.3f\n", done, de, dp, dx_text, ms_per_step);
-
-        if (!finite)
-            pass = false;
-        if (conserve && (std::fabs(de) > ENERGY_TOL || dp > MOMENTUM_TOL))
-            pass = false;
-        if (ref && r == 1 && dx > REFERENCE_TOL)
-            pass = false;
+        csv = std::make_unique<QTextStream>(csv_file.get());
+        *csv << "phase,step,time,rel_energy_error,rel_angular_error,dpx_quanta,dpy_quanta,max_residual,iterations_used,ref_max_dev,ms_per_step,kinetic,potential\n";
+        csv->setRealNumberPrecision(17);
     }
 
-    std::printf("\nchecks: %s%s%s\n", conserve ? "energy and momentum held by the projection" : "state stays finite (drift is informational)",
-        reference ? ", GPU matches the CPU double reference at the first read-back" : "", pass ? "  -> PASS" : "  -> FAIL");
+    const double e_scale = std::fabs(inv0.energy());
+    const double l_scale = std::max(std::fabs(inv0.angular), 1e-300);
+    double worst_e = 0.0;
+    bool momentum_exact = true;
+    double first_ref_dev = -1.0;
+    double worst_residual = 0.0;
+    bool unconverged = false;
+    bool overflow = false;
+
+    std::printf("\n%7s %8s %13s %13s %10s %12s %5s %13s %10s\n", "phase", "step", "dE/|E0|", "dL/|L0|", "dP[quanta]", "residual", "iters", "max|x-xref|", "ms/step");
+    auto report = [&](const char* phase, uint32_t step_no, double ms, double ref_dev) {
+        GpuInvariants inv;
+        if (!measure(rhi.get(), sim, inv))
+            return false;
+        const double de = (inv.energy() - inv0.energy()) / e_scale;
+        const double dl = (inv.angular - inv0.angular) / l_scale;
+        const i128 dpx = inv.px - inv0.px;
+        const i128 dpy = inv.py - inv0.py;
+        const double res = maxResidual(rhi.get(), sim);
+        const int used = step_no == 0 ? 0 : iterationsUsed(rhi.get(), sim);
+        unconverged = unconverged || used == -1;
+        overflow = overflow || used == -3;
+        worst_e = std::max(worst_e, std::fabs(de));
+        worst_residual = std::max(worst_residual, res);
+        momentum_exact = momentum_exact && dpx == 0 && dpy == 0;
+        char ref_text[32] = "-";
+        if (ref_dev >= 0.0)
+            std::snprintf(ref_text, sizeof(ref_text), "%.3e", ref_dev);
+        const QString dp = (dpx == 0 && dpy == 0) ? QStringLiteral("0 (exact)") : i128String(dpx) + QLatin1Char(',') + i128String(dpy);
+        std::printf("%7s %8u %13.3e %13.3e %10s %12.3e %5d %13s %10.2f\n", phase, step_no, de, dl, qPrintable(dp), res, used, ref_text, ms);
+        std::fflush(stdout);
+        if (csv)
+            *csv << phase << ',' << step_no << ',' << step_no * sc.params.time_step << ',' << de << ',' << dl << ','
+                 << i128String(dpx) << ',' << i128String(dpy) << ',' << res << ',' << used << ',' << ref_dev << ',' << ms << ','
+                 << inv.kinetic << ',' << inv.potential << '\n';
+        return true;
+    };
+    if (!report("start", 0, 0.0, reference ? 0.0 : -1.0))
+        return 2;
+
+    uint32_t done = 0;
+    for (uint32_t r = 1; r <= reports; ++r) {
+        const uint32_t target = static_cast<uint32_t>(static_cast<uint64_t>(steps) * r / reports);
+        double ms = 0.0;
+        if (!runSteps(rhi.get(), sim, target - done, ms))
+            return 2;
+        double ref_dev = -1.0;
+        if (ref) {
+            for (uint32_t s = done; s < target; ++s)
+                ref->step();
+            std::vector<double> pos;
+            if (!readBack(rhi.get(), sim.positionBuffer(), pos, 2 * static_cast<size_t>(n)))
+                return 2;
+            ref_dev = 0.0;
+            for (size_t i = 0; i < pos.size(); ++i)
+                ref_dev = std::max(ref_dev, std::fabs(pos[i] - ref->positions()[i]));
+            if (first_ref_dev < 0.0)
+                first_ref_dev = ref_dev;
+        }
+        done = target;
+        if (!report("forward", done, ms, ref_dev))
+            return 2;
+    }
+
+    double reverse_dev = -1.0;
+    if (parser.isSet(QStringLiteral("time-reverse"))) {
+        // Exact time reversal: negate the fixed-point velocities (exact), integrate back.
+        std::vector<Vel128> vel;
+        if (!readBack(rhi.get(), sim.velocityBuffer(), vel, n))
+            return 2;
+        for (Vel128& v : vel)
+            v = pack(-unpackX(v), -unpackY(v));
+        QRhiCommandBuffer* cb = nullptr;
+        if (rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess)
+            return 2;
+        QRhiResourceUpdateBatch* rub = rhi->nextResourceUpdateBatch();
+        rub->uploadStaticBuffer(sim.velocityBuffer(), vel.data());
+        cb->resourceUpdate(rub);
+        rhi->endOffscreenFrame();
+        inv0.px = -inv0.px;
+        inv0.py = -inv0.py;
+        inv0.angular = -inv0.angular;
+        done = 0;
+        for (uint32_t r = 1; r <= reports; ++r) {
+            const uint32_t target = static_cast<uint32_t>(static_cast<uint64_t>(steps) * r / reports);
+            double ms = 0.0;
+            if (!runSteps(rhi.get(), sim, target - done, ms))
+                return 2;
+            done = target;
+            if (!report("reverse", steps + done, ms, -1.0))
+                return 2;
+        }
+        std::vector<double> pos;
+        if (!readBack(rhi.get(), sim.positionBuffer(), pos, 2 * static_cast<size_t>(n)))
+            return 2;
+        reverse_dev = 0.0;
+        for (size_t i = 0; i < pos.size(); ++i)
+            reverse_dev = std::max(reverse_dev, std::fabs(pos[i] - sc.state.pos[i]));
+    }
+
+    // Pass criteria.
+    constexpr double ENERGY_TOL = 1e-11;    // worst |dE / E0| over the run
+    constexpr double REFERENCE_TOL = 1e-10; // GPU vs CPU positions at the first measurement
+    const bool energy_ok = worst_e <= ENERGY_TOL;
+    const bool ref_ok = !reference || (first_ref_dev >= 0.0 && first_ref_dev <= REFERENCE_TOL);
+    std::printf("\nmomentum   %s\n", momentum_exact ? "conserved exactly (bit for bit) at every measurement" : "NOT exact");
+    std::printf("energy     worst |dE/E0| = %.3e (limit %.0e)\n", worst_e, ENERGY_TOL);
+    std::printf("solver     worst last-iteration change of x' = %.3e\n", worst_residual);
+    if (unconverged)
+        std::printf("           (some measured steps used all iterations without reaching an exact fixed point: -1)\n");
+    if (overflow)
+        std::printf("OVERFLOW   a pair impulse exceeded 2^92 quanta in one step (-3): momentum exactness not guaranteed; reduce dt\n");
+    if (reference)
+        std::printf("reference  max |x_gpu - x_cpu| at the first measurement = %.3e (limit %.0e)\n", first_ref_dev, REFERENCE_TOL);
+    if (reverse_dev >= 0.0)
+        std::printf("reversal   max |x_back - x_start| = %.3e\n", reverse_dev);
+    const bool pass = momentum_exact && energy_ok && ref_ok && !overflow;
+    std::printf("result     %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
 }

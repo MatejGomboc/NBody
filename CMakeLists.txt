@@ -23,6 +23,7 @@ add_executable(NBody
     rhiscenewidget.h
     nbodysim2d.h
     nbodysim2d.cpp
+    fixedpoint.h
     nbodyreference.h
     nbodyreference.cpp
     selfcheck.h
@@ -32,13 +33,13 @@ add_executable(NBody
     simconfig.h
 )
 
-set(NBODY_SHADERS gravity positions kick conserve points_vert points_frag)
+set(NBODY_SHADERS predict iterate commit diagnostics points_vert points_frag)
 set(NBODY_SPV_FILES "")
 foreach(shader ${NBODY_SHADERS})
     set(spv_file ${CMAKE_BINARY_DIR}/shaders/${shader}.spv)
     add_custom_command(OUTPUT ${spv_file}
-        COMMAND ${SLANGC_EXECUTABLE} -target spirv -o ${spv_file} ${CMAKE_SOURCE_DIR}/shaders/${shader}.slang
-        DEPENDS ${CMAKE_SOURCE_DIR}/shaders/${shader}.slang
+        COMMAND ${SLANGC_EXECUTABLE} -target spirv -I ${CMAKE_SOURCE_DIR}/shaders -o ${spv_file} ${CMAKE_SOURCE_DIR}/shaders/${shader}.slang
+        DEPENDS ${CMAKE_SOURCE_DIR}/shaders/${shader}.slang ${CMAKE_SOURCE_DIR}/shaders/common.slang
         COMMENT "slangc ${shader}.slang -> ${shader}.spv")
     list(APPEND NBODY_SPV_FILES ${spv_file})
 endforeach()
@@ -55,6 +56,6 @@ target_link_libraries(NBody PRIVATE
 
 # Headless checks of the GPU simulation against a CPU double-precision reference (ctest).
 enable_testing()
-add_test(NAME check_bound COMMAND NBody --check --scenario bound --points 1000 --steps 200)
-add_test(NAME check_bound_multi_workgroup COMMAND NBody --check --scenario bound --points 3000 --steps 50 --seed 7)
-add_test(NAME check_app COMMAND NBody --check --scenario app --points 2000 --steps 100)
+add_test(NAME check_cluster COMMAND NBody --check --scenario cluster --points 1000 --steps 200 --time-reverse)
+add_test(NAME check_cluster_odd_n COMMAND NBody --check --scenario cluster --points 1531 --steps 50 --iterations 3 --seed 7)
+add_test(NAME check_app COMMAND NBody --check --scenario app --points 2048 --steps 100)
