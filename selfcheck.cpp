@@ -1,6 +1,7 @@
 #include <QCommandLineParser>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QSaveFile>
 #include <QTextStream>
 #include <QVersionNumber>
 #include <QVulkanInstance>
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include "nbodysim2d.h"
 #include "selfcheck.h"
 #include "simconfig.h"
@@ -184,7 +186,72 @@ QString i128String(i128 v)
     return neg ? QLatin1Char('-') + s : s;
 }
 
+// A checkpoint holds the exact state after a step: the predictor needs positions, the 128-bit
+// velocities and the previous step's mean acceleration, so a resumed run continues bit for bit as
+// if it had never stopped. It also keeps the starting invariants, so errors stay relative to t = 0.
+struct CheckpointHeader {
+    char magic[8] = { 'N', 'B', 'O', 'D', 'Y', 'C', 'K', '1' };
+    uint32_t n = 0;
+    uint32_t iterations = 0;
+    uint64_t step = 0;
+    double attraction = 0.0, softening = 0.0, time_step = 0.0, quantum = 0.0;
+    double kinetic0 = 0.0, potential0 = 0.0, angular0 = 0.0;
+    uint64_t px0[2] = {}, py0[2] = {}; // lo, hi
+    double worst_energy = 0.0;
+    uint32_t momentum_exact = 1, overflow = 0;
+    char scenario[16] = {};
+};
+static_assert(std::is_trivially_copyable_v<CheckpointHeader>);
+
+struct Checkpoint {
+    CheckpointHeader h;
+    std::vector<double> pos, acc;
+    std::vector<Vel128> vel;
+};
+
+bool saveCheckpoint(const QString& path, const Checkpoint& c)
+{
+    QSaveFile f(path); // writes a temporary file and renames it on commit: never a half-written checkpoint
+    if (!f.open(QIODevice::WriteOnly))
+        return false;
+    auto put = [&](const void* p, size_t size) { return f.write(static_cast<const char*>(p), static_cast<qint64>(size)) == static_cast<qint64>(size); };
+    if (!put(&c.h, sizeof(c.h)) || !put(c.pos.data(), c.pos.size() * sizeof(double)) || !put(c.vel.data(), c.vel.size() * sizeof(Vel128))
+        || !put(c.acc.data(), c.acc.size() * sizeof(double)))
+        return false;
+    return f.commit();
 }
+
+bool loadCheckpoint(const QString& path, Checkpoint& c)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly))
+        return false;
+    auto get = [&](void* p, size_t size) { return f.read(static_cast<char*>(p), static_cast<qint64>(size)) == static_cast<qint64>(size); };
+    const CheckpointHeader expected;
+    if (!get(&c.h, sizeof(c.h)) || std::memcmp(c.h.magic, expected.magic, sizeof(expected.magic)) != 0 || c.h.n < 2)
+        return false;
+    const size_t n = c.h.n;
+    if (static_cast<size_t>(f.size()) != sizeof(c.h) + n * (4 * sizeof(double) + sizeof(Vel128)))
+        return false;
+    c.pos.resize(2 * n);
+    c.vel.resize(n);
+    c.acc.resize(2 * n);
+    return get(c.pos.data(), c.pos.size() * sizeof(double)) && get(c.vel.data(), c.vel.size() * sizeof(Vel128))
+        && get(c.acc.data(), c.acc.size() * sizeof(double));
+}
+
+i128 fromWords(const uint64_t w[2])
+{
+    return make(w[0], w[1]);
+}
+
+void toWords(i128 v, uint64_t w[2])
+{
+    w[0] = lo(v);
+    w[1] = hi(v);
+}
+
+} // namespace
 
 int runSelfCheck(const QStringList& arguments)
 {
@@ -209,6 +276,9 @@ int runSelfCheck(const QStringList& arguments)
         { QStringLiteral("time-reverse"), QStringLiteral("After the run, reverse all velocities, run as many steps back and compare with the start.") },
         { QStringLiteral("csv"), QStringLiteral("Write the measurements to this CSV file."), QStringLiteral("file") },
         { QStringLiteral("bench"), QStringLiteral("Only time the steps for each of these comma-separated point counts."), QStringLiteral("list") },
+        { QStringLiteral("checkpoint"), QStringLiteral("Save the exact state to FILE at every measurement (atomically). If FILE exists, resume from it: "
+                                                       "--steps is then the total to reach, and --csv is appended to."), QStringLiteral("file") },
+        { QStringLiteral("report-every"), QStringLiteral("Measure (and checkpoint) every N steps instead of --reports times."), QStringLiteral("n") },
     });
     parser.process(arguments);
 
@@ -279,41 +349,76 @@ int runSelfCheck(const QStringList& arguments)
         return 0;
     }
 
-    const uint32_t n = parser.value(QStringLiteral("points")).toUInt();
+    const QString checkpoint_path = parser.value(QStringLiteral("checkpoint"));
+    std::optional<Checkpoint> resume;
+    if (!checkpoint_path.isEmpty() && QFile::exists(checkpoint_path)) {
+        resume.emplace();
+        if (!loadCheckpoint(checkpoint_path, *resume)) {
+            std::fprintf(stderr, "%s is not a valid checkpoint.\n", qPrintable(checkpoint_path));
+            return 2;
+        }
+    }
+    const uint32_t n = resume ? resume->h.n : parser.value(QStringLiteral("points")).toUInt();
     if (n < 2) {
         std::fprintf(stderr, "Need at least 2 points.\n");
         return 2;
     }
+    const uint32_t start_step = resume ? static_cast<uint32_t>(resume->h.step) : 0;
+    if (start_step >= steps) {
+        std::printf("checkpoint %s is already at step %u of %u\n", qPrintable(checkpoint_path), start_step, steps);
+        return 0;
+    }
     const QString ref_mode = parser.value(QStringLiteral("reference"));
-    const bool reference = ref_mode == QLatin1String("on") || (ref_mode == QLatin1String("auto") && n <= 2048);
-    const Scenario sc = makeScenario(n);
-
+    // The CPU comparisons start from t = 0 and cannot be resumed.
+    const bool reference = !resume && (ref_mode == QLatin1String("on") || (ref_mode == QLatin1String("auto") && n <= 2048));
+    std::optional<Scenario> sc;
     NBodySim2D sim;
-    if (!initSim(sim, sc))
-        return 2;
-    const double quantum = sim.velocityQuantum();
-    std::printf("scenario   %s, N=%u, dt=%g, steps=%u, iterations=%u, softening=%g, seed=%u\n", qPrintable(scenario_name), n,
-        sc.params.time_step, steps, iterations, sc.params.softening, seed);
-    std::printf("velocity   128-bit fixed point, quantum 2^%d\n", std::ilogb(quantum));
-
     GpuInvariants inv0;
-    if (!measure(rhi.get(), sim, inv0))
-        return 2;
-    std::printf("initial    E=%.17e  (KE=%.6e, PE=%.6e)  Lz=%.6e  P=(%s, %s) quanta\n", inv0.energy(), inv0.kinetic, inv0.potential,
-        inv0.angular, qPrintable(i128String(inv0.px)), qPrintable(i128String(inv0.py)));
-    {
-        const NBodyInvariants cpu = computeInvariants(sc.state.pos, toFixedPoint(sc.state.vel, quantum), sc.params, quantum);
+    if (resume) {
+        const CheckpointHeader& h = resume->h;
+        const NBodyParams p{ h.attraction, h.softening, h.time_step, h.iterations };
+        QRhiCommandBuffer* cb = nullptr;
+        QString error;
+        if (rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess)
+            return 2;
+        const bool ok = sim.initExact(rhi.get(), cb, p, h.quantum, resume->pos, resume->vel, resume->acc, error);
+        rhi->endOffscreenFrame();
+        if (!ok) {
+            std::fprintf(stderr, "%s\n", qPrintable(error));
+            return 2;
+        }
+        inv0 = { h.kinetic0, h.potential0, h.angular0, fromWords(h.px0), fromWords(h.py0) };
+    } else {
+        sc = makeScenario(n);
+        if (!initSim(sim, *sc))
+            return 2;
+    }
+    const NBodyParams& params = sim.params();
+    const double quantum = sim.velocityQuantum();
+    const QString scenario_label = resume ? QString::fromLatin1(resume->h.scenario, qstrnlen(resume->h.scenario, sizeof(resume->h.scenario))) : scenario_name;
+    std::printf("scenario   %s, N=%u, dt=%g, steps=%u, iterations=%u, softening=%g%s\n", qPrintable(scenario_label), n,
+        params.time_step, steps, params.iterations, params.softening, resume ? "" : qPrintable(QStringLiteral(", seed=%1").arg(seed)));
+    std::printf("velocity   128-bit fixed point, quantum 2^%d\n", std::ilogb(quantum));
+    if (resume)
+        std::printf("resumed    from %s at step %u (errors stay relative to step 0)\n", qPrintable(checkpoint_path), start_step);
+
+    if (!resume) {
+        if (!measure(rhi.get(), sim, inv0))
+            return 2;
+        std::printf("initial    E=%.17e  (KE=%.6e, PE=%.6e)  Lz=%.6e  P=(%s, %s) quanta\n", inv0.energy(), inv0.kinetic, inv0.potential,
+            inv0.angular, qPrintable(i128String(inv0.px)), qPrintable(i128String(inv0.py)));
+        const NBodyInvariants cpu = computeInvariants(sc->state.pos, toFixedPoint(sc->state.vel, quantum), sc->params, quantum);
         std::printf("           CPU double: E=%.17e  (GPU-CPU)/|E| = %.3e\n", cpu.energy(), (inv0.energy() - cpu.energy()) / std::fabs(cpu.energy()));
     }
 
     std::unique_ptr<NBodyReference> ref;
     if (reference)
-        ref = std::make_unique<NBodyReference>(sc.params, sc.state, quantum);
+        ref = std::make_unique<NBodyReference>(sc->params, sc->state, quantum);
 
     std::unique_ptr<LeapfrogReference> leap;
     double leap_e0 = 0.0;
-    if (parser.isSet(QStringLiteral("leapfrog"))) {
-        leap = std::make_unique<LeapfrogReference>(sc.params, sc.state);
+    if (parser.isSet(QStringLiteral("leapfrog")) && !resume) {
+        leap = std::make_unique<LeapfrogReference>(sc->params, sc->state);
         leap_e0 = leap->energy();
     }
     const QString snapshot_dir = parser.value(QStringLiteral("snapshots"));
@@ -322,23 +427,25 @@ int runSelfCheck(const QStringList& arguments)
     std::unique_ptr<QTextStream> csv;
     if (parser.isSet(QStringLiteral("csv"))) {
         csv_file = std::make_unique<QFile>(parser.value(QStringLiteral("csv")));
-        if (!csv_file->open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        const bool append = resume && csv_file->exists() && csv_file->size() > 0;
+        if (!csv_file->open(QIODevice::WriteOnly | QIODevice::Text | (append ? QIODevice::Append : QIODevice::Truncate))) {
             std::fprintf(stderr, "Cannot write %s\n", qPrintable(csv_file->fileName()));
             return 2;
         }
         csv = std::make_unique<QTextStream>(csv_file.get());
-        *csv << "phase,step,time,rel_energy_error,rel_angular_error,dpx_quanta,dpy_quanta,max_residual,iterations_used,ref_max_dev,ms_per_step,kinetic,potential,leapfrog_rel_energy_error,leapfrog_momentum\n";
+        if (!append)
+            *csv << "phase,step,time,rel_energy_error,rel_angular_error,dpx_quanta,dpy_quanta,max_residual,iterations_used,ref_max_dev,ms_per_step,kinetic,potential,leapfrog_rel_energy_error,leapfrog_momentum\n";
         csv->setRealNumberPrecision(17);
     }
 
     const double e_scale = std::fabs(inv0.energy());
     const double l_scale = std::max(std::fabs(inv0.angular), 1e-300);
-    double worst_e = 0.0;
-    bool momentum_exact = true;
+    double worst_e = resume ? resume->h.worst_energy : 0.0;
+    bool momentum_exact = !resume || resume->h.momentum_exact != 0;
     double first_ref_dev = -1.0;
     double worst_residual = 0.0;
     bool unconverged = false;
-    bool overflow = false;
+    bool overflow = resume && resume->h.overflow != 0;
 
     std::printf("\n%7s %8s %13s %13s %10s %12s %5s %13s %10s\n", "phase", "step", "dE/|E0|", "dL/|L0|", "dP[quanta]", "residual", "iters", "max|x-xref|", "ms/step");
     auto report = [&](const char* phase, uint32_t step_no, double ms, double ref_dev) {
@@ -382,17 +489,61 @@ int runSelfCheck(const QStringList& arguments)
             std::printf("%7s %8s %13.3e   (CPU leapfrog: dE/|E0|; |P| = %.3e)\n", "", "", leap_de, leap_p);
         std::fflush(stdout);
         if (csv)
-            *csv << phase << ',' << step_no << ',' << step_no * sc.params.time_step << ',' << de << ',' << dl << ','
+            *csv << phase << ',' << step_no << ',' << step_no * params.time_step << ',' << de << ',' << dl << ','
                  << i128String(dpx) << ',' << i128String(dpy) << ',' << res << ',' << used << ',' << ref_dev << ',' << ms << ','
                  << inv.kinetic << ',' << inv.potential << ',' << leap_de << ',' << leap_p << '\n';
+        if (csv)
+            csv->flush();
         return true;
     };
-    if (!report("start", 0, 0.0, reference ? 0.0 : -1.0))
+
+    auto checkpoint = [&](uint32_t step_no) {
+        if (checkpoint_path.isEmpty())
+            return true;
+        Checkpoint c;
+        if (!readBack(rhi.get(), sim.positionBuffer(), c.pos, 2 * static_cast<size_t>(n)) || !readBack(rhi.get(), sim.velocityBuffer(), c.vel, n)
+            || !readBack(rhi.get(), sim.accelerationBuffer(), c.acc, 2 * static_cast<size_t>(n)))
+            return false;
+        CheckpointHeader& h = c.h;
+        h.n = n;
+        h.iterations = params.iterations;
+        h.step = step_no;
+        h.attraction = params.attraction;
+        h.softening = params.softening;
+        h.time_step = params.time_step;
+        h.quantum = quantum;
+        h.kinetic0 = inv0.kinetic;
+        h.potential0 = inv0.potential;
+        h.angular0 = inv0.angular;
+        toWords(inv0.px, h.px0);
+        toWords(inv0.py, h.py0);
+        h.worst_energy = worst_e;
+        h.momentum_exact = momentum_exact ? 1 : 0;
+        h.overflow = overflow ? 1 : 0;
+        const QByteArray name = scenario_label.toLatin1().left(sizeof(h.scenario) - 1);
+        std::memcpy(h.scenario, name.constData(), static_cast<size_t>(name.size()));
+        if (!saveCheckpoint(checkpoint_path, c)) {
+            std::fprintf(stderr, "Cannot write the checkpoint %s\n", qPrintable(checkpoint_path));
+            return false;
+        }
+        return true;
+    };
+
+    if (!resume && (!report("start", 0, 0.0, reference ? 0.0 : -1.0) || !checkpoint(0)))
         return 2;
 
-    uint32_t done = 0;
-    for (uint32_t r = 1; r <= reports; ++r) {
-        const uint32_t target = static_cast<uint32_t>(static_cast<uint64_t>(steps) * r / reports);
+    // Measurement points: every --report-every steps, or --reports evenly spaced ones.
+    const uint32_t report_every = parser.value(QStringLiteral("report-every")).toUInt();
+    auto nextTarget = [&](uint32_t done_steps, uint32_t r) {
+        if (report_every > 0)
+            return std::min(steps, (done_steps / report_every + 1) * report_every);
+        return static_cast<uint32_t>(static_cast<uint64_t>(steps) * r / reports);
+    };
+    uint32_t done = start_step;
+    for (uint32_t r = 1; done < steps; ++r) {
+        const uint32_t target = nextTarget(done, r);
+        if (target <= done)
+            continue;
         double ms = 0.0;
         if (!runSteps(rhi.get(), sim, target - done, ms))
             return 2;
@@ -413,12 +564,12 @@ int runSelfCheck(const QStringList& arguments)
                 first_ref_dev = ref_dev;
         }
         done = target;
-        if (!report("forward", done, ms, ref_dev))
+        if (!report("forward", done, ms, ref_dev) || !checkpoint(done))
             return 2;
     }
 
     double reverse_dev = -1.0;
-    if (parser.isSet(QStringLiteral("time-reverse"))) {
+    if (parser.isSet(QStringLiteral("time-reverse")) && !resume && checkpoint_path.isEmpty()) {
         // Exact time reversal: negate the fixed-point velocities (exact), integrate back.
         std::vector<Vel128> vel;
         if (!readBack(rhi.get(), sim.velocityBuffer(), vel, n))
@@ -450,7 +601,7 @@ int runSelfCheck(const QStringList& arguments)
             return 2;
         reverse_dev = 0.0;
         for (size_t i = 0; i < pos.size(); ++i)
-            reverse_dev = std::max(reverse_dev, std::fabs(pos[i] - sc.state.pos[i]));
+            reverse_dev = std::max(reverse_dev, std::fabs(pos[i] - sc->state.pos[i]));
     }
 
     // Pass criteria.

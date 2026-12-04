@@ -36,9 +36,22 @@ NBodySim2D::~NBodySim2D() = default;
 
 bool NBodySim2D::init(QRhi* rhi, QRhiCommandBuffer* cb, const NBodyParams& params, const NBodyState& state, QString& error_message)
 {
-    const uint32_t n = state.size();
-    if (n == 0 || state.vel.size() != state.pos.size()) {
+    if (state.size() == 0 || state.vel.size() != state.pos.size()) {
         error_message = QStringLiteral("The initial state needs at least one point and as many velocities as positions.");
+        return false;
+    }
+    const double quantum = ::velocityQuantum(state, params);
+    const std::vector<double> zeros(state.pos.size(), 0.0); // the first predictor is x + dt v; the iterations correct it
+    return initExact(rhi, cb, params, quantum, state.pos, toFixedPoint(state.vel, quantum), zeros, error_message);
+}
+
+bool NBodySim2D::initExact(QRhi* rhi, QRhiCommandBuffer* cb, const NBodyParams& params, double quantum,
+                           const std::vector<double>& pos, const std::vector<Vel128>& vel, const std::vector<double>& acc,
+                           QString& error_message)
+{
+    const uint32_t n = static_cast<uint32_t>(pos.size() / 2);
+    if (n == 0 || pos.size() != 2 * static_cast<size_t>(n) || vel.size() != n || acc.size() != pos.size() || !(quantum > 0.0)) {
+        error_message = QStringLiteral("The state needs at least one point, matching array sizes and a positive velocity quantum.");
         return false;
     }
     if (!(params.softening > 0.0) || !(params.time_step > 0.0) || params.iterations == 0 || params.iterations > MAX_ITERATIONS) {
@@ -64,7 +77,7 @@ bool NBodySim2D::init(QRhi* rhi, QRhiCommandBuffer* cb, const NBodyParams& param
     m_params = params;
     m_num_points = n;
     m_workgroups = static_cast<int>((n + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE);
-    m_quantum = ::velocityQuantum(state, params);
+    m_quantum = quantum;
 
     auto newBuffer = [&](QRhiBuffer::UsageFlags usage, quint32 size) {
         auto b = std::unique_ptr<QRhiBuffer>(rhi->newBuffer(QRhiBuffer::Immutable, usage, size));
@@ -141,17 +154,15 @@ bool NBodySim2D::init(QRhi* rhi, QRhiCommandBuffer* cb, const NBodyParams& param
 
     const SimParams sp{ params.time_step, params.attraction, params.softening * params.softening, m_quantum, 1.0 / m_quantum,
         0x1.8p98, 0x1.8p98, 0x1.8p52, 0x1.8p52, n, 0 };
-    const std::vector<Vel128> vel = toFixedPoint(state.vel, m_quantum);
-    const std::vector<double> zeros(2 * static_cast<size_t>(n), 0.0);
     std::vector<float> render(2 * static_cast<size_t>(n));
     for (size_t i = 0; i < render.size(); ++i)
-        render[i] = static_cast<float>(state.pos[i]);
+        render[i] = static_cast<float>(pos[i]);
 
     QRhiResourceUpdateBatch* rub = rhi->nextResourceUpdateBatch();
     rub->uploadStaticBuffer(m_params_buf.get(), &sp);
-    rub->uploadStaticBuffer(m_pos.get(), state.pos.data());
+    rub->uploadStaticBuffer(m_pos.get(), pos.data());
     rub->uploadStaticBuffer(m_vel.get(), vel.data());
-    rub->uploadStaticBuffer(m_acc.get(), zeros.data()); // the first predictor is x + dt v; the iterations correct it
+    rub->uploadStaticBuffer(m_acc.get(), acc.data());
     rub->uploadStaticBuffer(m_render.get(), render.data());
     std::vector<char> iter(MAX_ITERATIONS * m_iter_stride, 0);
     for (uint32_t k = 0; k < MAX_ITERATIONS; ++k)

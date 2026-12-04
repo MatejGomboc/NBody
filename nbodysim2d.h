@@ -25,6 +25,11 @@ public:
     ~NBodySim2D();
 
     bool init(QRhi* rhi, QRhiCommandBuffer* cb, const NBodyParams& params, const NBodyState& state, QString& error_message);
+    // Starts from an exact saved state: positions, 128-bit velocities in units of quantum, and the
+    // previous step's mean acceleration (the predictor's input). init() calls it.
+    bool initExact(QRhi* rhi, QRhiCommandBuffer* cb, const NBodyParams& params, double quantum,
+                   const std::vector<double>& pos, const std::vector<Vel128>& vel, const std::vector<double>& acc,
+                   QString& error_message);
     void step(QRhiCommandBuffer* cb);
     void diagnostics(QRhiCommandBuffer* cb);
     void release();
@@ -36,6 +41,7 @@ public:
     QRhiBuffer* renderBuffer() const { return m_render.get(); }       // float2 per point
     QRhiBuffer* positionBuffer() const { return m_pos.get(); }        // double2 per point
     QRhiBuffer* velocityBuffer() const { return m_vel.get(); }        // Vel128 per point
+    QRhiBuffer* accelerationBuffer() const { return m_acc.get(); }   // double2 per point: last step's mean acceleration
     QRhiBuffer* residualBuffer() const { return m_residual.get(); }   // double per point: last iteration's |dx'|
     QRhiBuffer* diagnosticsBuffer() const { return m_diag.get(); }    // 4 doubles per point: KE, PE, Lz, 0
     QRhiBuffer* flagsBuffer() const { return m_flags.get(); }         // uint per iteration: != 0 if it moved x'

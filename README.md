@@ -146,6 +146,26 @@ Each measurement reports:
 - the deviation from a single-threaded CPU mirror of the integrator (up to 2048 points by
   default)
 
+### Long runs: checkpoint and resume
+
+```sh
+xvfb-run -a ./build/NBody --check --points 4096 --steps 1000000 --report-every 1000 \
+  --checkpoint run/state.ck --csv run/run.csv
+```
+
+`--checkpoint FILE` saves the exact state at every measurement: positions, the 128-bit
+velocities, the predictor's acceleration and the starting invariants. The write is atomic
+(a temporary file, then a rename). If FILE already exists, the run resumes from it and appends
+to the CSV. `--steps` is then the total to reach, and errors stay relative to step 0. A resumed
+run continues **bit for bit** as if it had never stopped.
+
+`tools/longrun.sh` runs a simulation in timed segments that resume from the checkpoint.
+With `commit` it also commits and pushes the run directory after each segment:
+
+```sh
+tools/longrun.sh runs/long 1800 4 commit -- --points 4096 --steps 1000000 --report-every 1000
+```
+
 `--leapfrog` adds a textbook double-precision leapfrog on the CPU for comparison.
 `--time-reverse` integrates back to the start. The run passes when momentum is exact,
 |ΔE/E| ≤ 1e-11, the GPU matches the CPU mirror to 1e-10, and no overflow occurred.
@@ -161,4 +181,5 @@ Each measurement reports:
 | `nbodysim2d.*` | QRhi compute pipelines and buffers |
 | `nbodyreference.*`, `fixedpoint.h` | initial conditions, CPU mirror, leapfrog baseline, invariants |
 | `rhiscenewidget.*`, `mainwindow.*`, `simconfig.h` | the GUI |
-| `selfcheck.*` | `--check` |
+| `selfcheck.*` | `--check`, checkpoints |
+| `tools/longrun.sh` | resumable long runs in segments |
