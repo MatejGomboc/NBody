@@ -1,0 +1,9 @@
+=== segment 1/3 2026-12-04T20:28:09Z
+device     llvmpipe (LLVM 20.1.2, 256 bits)
+scenario   cluster, N=4096, dt=0.002, steps=100000000, iterations=16, softening=0.01, seed=1
+velocity   128-bit fixed point, quantum 2^-83
+initial    E=-1.49639109910315301e+03  (KE=1.938949e+03, PE=-3.435340e+03)  Lz=7.045534e+02  P=(-1167551627264, 778676731904) quanta
+           CPU double: E=-1.49639109910315301e+03  (GPU-CPU)/|E| = 0.000e+00
+
+  phase     step       dE/|E0|       dL/|L0| dP[quanta]     residual iters   max|x-xref|    ms/step
+  start        0     0.000e+00     0.000e+00  0 (exact)    0.000e+00     0             -       0.00

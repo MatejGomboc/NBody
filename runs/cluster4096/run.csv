@@ -1,0 +1,2 @@
+phase,step,time,rel_energy_error,rel_angular_error,dpx_quanta,dpy_quanta,max_residual,iterations_used,ref_max_dev,ms_per_step,kinetic,potential,leapfrog_rel_energy_error,leapfrog_momentum
+start,0,0,0,0,0,0,0,0,-1,0,1938.9492723714498,-3435.3403714746028,nan,nan
