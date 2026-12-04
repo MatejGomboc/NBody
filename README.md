@@ -31,8 +31,9 @@ For the Plummer potential the pair term has the closed form
 It needs no division by `r' - r`, so it has no cancellation. At the solution of these implicit
 equations the change in kinetic energy equals minus the change in potential energy
 *identically*. The equations are solved by fixed-point iteration on the GPU. Each iteration
-records whether any position changed, and once one iteration reproduces its input bit for
-bit, the remaining dispatches only copy. Typically that takes 5–6 iterations. The predictor
+records whether any position moved by more than 2^-50 of its size (a few units in the last
+place; rounding can otherwise leave it flipping between neighbouring doubles for ever).
+Once none did, the remaining dispatches only copy. Typically that takes 5 iterations. The predictor
 is `x + dt v + dt²/2 a`, using the previous step's mean acceleration.
 
 **Exact momentum.** Velocities are stored as 128-bit two's-complement integers
@@ -46,7 +47,7 @@ Summing 128-bit integers for every pair would be slow (4.2× the cost of a plain
 Instead each impulse is split into a coarse part (a multiple of 2^46 quanta) and a fine part
 (whole quanta), both rounded by `(f + C) - C`. Within a tile of 128 pairs, both parts sum
 **exactly** in ordinary doubles, because the magnitudes are bounded. Only the tile totals go
-into the 128-bit accumulator. This costs about 25% instead of 320%. A GPU flag reports the
+into the 128-bit accumulator. This costs about 30% instead of 320%. A GPU flag reports the
 (never yet observed) case of a single pair impulse above 2^92 quanta, beyond the range where
 exactness is guaranteed.
 

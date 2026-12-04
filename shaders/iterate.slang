@@ -29,7 +29,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 lid : SV_GroupThreadID)
 {
     const uint n = P.n;
     const uint i = id.x;
-    // The previous iteration changed nothing, bit for bit: this one would reproduce it, so only pass it on.
+    // The previous iteration moved nothing beyond rounding level: the solution has converged, so only pass it on.
     // (A uniform branch: every invocation reads the same flag.)
     if (I.k > 0 && flags[I.k - 1] == 0) {
         if (i < n)
@@ -88,6 +88,8 @@ void main(uint3 id : SV_DispatchThreadID, uint3 lid : SV_GroupThreadID)
     posOut[i] = xn;
     const double2 r = abs(xn - xni);
     residual[i] = max(r.x, r.y);
-    if (any(xn != xni))
+    // Converged when no coordinate moved by more than 2^-50 of its size (a few units in the last place):
+    // rounding can leave the iteration flipping between neighbouring doubles for ever.
+    if (any(abs(xn - xni) > 8.8817841970012523e-16 * abs(xn)))
         InterlockedOr(flags[I.k], 1u);
 }
