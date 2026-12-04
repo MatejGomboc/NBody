@@ -50,3 +50,19 @@ forward    32000    -3.039e-16     5.486e-15  0 (exact)    2.776e-17     5      
 forward    33000    -3.039e-16     4.518e-15  0 (exact)    5.551e-17     6             -      98.29
 forward    34000    -4.558e-16     4.679e-15  0 (exact)    2.776e-17     5             -      98.08
 === segment 2 ended with status 124
+=== segment 3/3 2026-12-04T21:28:14Z
+device     llvmpipe (LLVM 20.1.2, 256 bits)
+scenario   cluster, N=4096, dt=0.002, steps=100000000, iterations=16, softening=0.01
+velocity   128-bit fixed point, quantum 2^-83
+resumed    from /home/user/NBody/runs/cluster4096/state.ck at step 34000 (errors stay relative to step 0)
+
+  phase     step       dE/|E0|       dL/|L0| dP[quanta]     residual iters   max|x-xref|    ms/step
+forward    35000    -6.078e-16     4.679e-15  0 (exact)    0.000e+00     6             -      97.55
+forward    36000    -6.078e-16     4.357e-15  0 (exact)    1.388e-17     5             -      97.12
+forward    37000    -6.078e-16     4.357e-15  0 (exact)    5.551e-17     5             -      98.50
+forward    38000    -6.078e-16     3.550e-15  0 (exact)    0.000e+00     6             -      98.92
+forward    39000    -7.597e-16     2.904e-15  0 (exact)    5.551e-17     5             -      95.56
+forward    40000    -6.078e-16     1.291e-15  0 (exact)    2.776e-17     5             -      95.39
+forward    41000    -7.597e-16     1.614e-15  0 (exact)    0.000e+00     6             -      96.09
+forward    42000    -6.078e-16     1.130e-15  0 (exact)    2.776e-17     5             -      95.76
+=== segment 1/3 2026-12-04T21:42:47Z
