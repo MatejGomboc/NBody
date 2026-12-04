@@ -1,39 +1,8 @@
-#include <QByteArray>
-#include <QCoreApplication>
-#include <QFile>
-#include <QShader>
-#include <QString>
+#include <rhi/qshader.h>
 #include <rhi/qrhi.h>
 #include "rhiscenewidget.h"
 #include "nbodysim2d.h"
-
-namespace {
-
-QString shaderDirPath()
-{
-    const QByteArray env = qgetenv("NBODY_SHADER_DIR");
-    if (!env.isEmpty())
-        return QString::fromLocal8Bit(env);
-    return QCoreApplication::applicationDirPath() + QStringLiteral("/shaders");
-}
-
-QShader loadSpirvShader(const QString& file_name, QShader::Stage stage, QString& error_message)
-{
-    QFile f(shaderDirPath() + QLatin1Char('/') + file_name);
-    if (!f.open(QIODevice::ReadOnly)) {
-        error_message = QStringLiteral("Cannot open shader file %1").arg(file_name);
-        return QShader();
-    }
-    const QByteArray data = f.readAll();
-    QShader shader;
-    shader.setStage(stage);
-    shader.setShader(QShaderKey(QShader::SpirvShader, QShader::StandardShader), QShaderCode(data));
-    if (!shader.isValid())
-        error_message = QStringLiteral("Invalid SPIR-V shader %1").arg(file_name);
-    return shader;
-}
-
-}
+#include "shaderloader.h"
 
 RhiSceneWidget::RhiSceneWidget(QWidget* parent) :
     QRhiWidget(parent)
@@ -46,19 +15,16 @@ RhiSceneWidget::~RhiSceneWidget()
     releaseResources();
 }
 
-bool RhiSceneWidget::configure(uint32_t num_points, float attraction, float radius, float time_step,
-    float max_pos, float max_vel, float max_start_vel, float zoom, QString& error_message)
+bool RhiSceneWidget::configure(uint32_t num_points, const NBodyParams& params, float max_start_pos, float max_start_vel,
+    float zoom, QString& error_message)
 {
     if (num_points == 0) {
         error_message = QStringLiteral("Number of points must be positive.");
         return false;
     }
     m_num_points = num_points;
-    m_attraction = attraction;
-    m_radius = radius;
-    m_time_step = time_step;
-    m_max_pos = max_pos;
-    m_max_vel = max_vel;
+    m_params = params;
+    m_max_start_pos = max_start_pos;
     m_max_start_vel = max_start_vel;
     m_zoom = zoom;
     m_configured = true;
@@ -82,10 +48,11 @@ void RhiSceneWidget::initialize(QRhiCommandBuffer* cb)
         return;
 
     m_sim = std::make_unique<NBodySim2D>();
-    std::string sim_error;
-    if (!m_sim->init(m_rhi, cb, m_num_points, m_attraction, m_radius, m_time_step,
-            m_max_pos, m_max_vel, m_max_start_vel, sim_error)) {
-        emit errorOccurred(QString::fromStdString(sim_error));
+    QString sim_error;
+    if (!m_sim->init(m_rhi, cb, m_params,
+            NBodySim2D::generateRandomLocations(m_num_points, m_max_start_pos),
+            NBodySim2D::generateRandomLocations(m_num_points, m_max_start_vel), sim_error)) {
+        emit errorOccurred(sim_error);
         return;
     }
 
@@ -97,7 +64,7 @@ void RhiSceneWidget::initialize(QRhiCommandBuffer* cb)
 
     m_srb.reset(m_rhi->newShaderResourceBindings());
     m_srb->setBindings({
-        QRhiShaderResourceBinding::storageBuffer(0, QRhiShaderResourceBinding::VertexStage, m_sim->positionBuffer()),
+        QRhiShaderResourceBinding::bufferLoad(0, QRhiShaderResourceBinding::VertexStage, m_sim->positionBuffer()),
         QRhiShaderResourceBinding::uniformBuffer(1, QRhiShaderResourceBinding::VertexStage, m_ubuf.get()),
     });
     if (!m_srb->create()) {

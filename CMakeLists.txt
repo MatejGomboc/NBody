@@ -11,7 +11,7 @@ set(CMAKE_AUTORCC ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 6.8.3 REQUIRED COMPONENTS Widgets)
 find_program(SLANGC_EXECUTABLE slangc REQUIRED)
 
 add_executable(NBody
@@ -23,6 +23,13 @@ add_executable(NBody
     rhiscenewidget.h
     nbodysim2d.h
     nbodysim2d.cpp
+    nbodyreference.h
+    nbodyreference.cpp
+    selfcheck.h
+    selfcheck.cpp
+    shaderloader.h
+    shaderloader.cpp
+    simconfig.h
 )
 
 set(NBODY_SHADERS gravity positions kick conserve points_vert points_frag)
@@ -45,3 +52,9 @@ target_link_libraries(NBody PRIVATE
     Qt6::Widgets
     Qt6::GuiPrivate
 )
+
+# Headless checks of the GPU simulation against a CPU double-precision reference (ctest).
+enable_testing()
+add_test(NAME check_bound COMMAND NBody --check --scenario bound --points 1000 --steps 200)
+add_test(NAME check_bound_multi_workgroup COMMAND NBody --check --scenario bound --points 3000 --steps 50 --seed 7)
+add_test(NAME check_app COMMAND NBody --check --scenario app --points 2000 --steps 100)

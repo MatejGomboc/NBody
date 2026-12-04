@@ -2,6 +2,8 @@
 #include "mainwindow.h"
 #include "ui_mainwindow.h"
 
+using namespace SimConfig;
+
 MainWindow::MainWindow(QWidget* parent) :
     QMainWindow(parent),
     m_ui(new Ui::MainWindow),
@@ -22,8 +24,9 @@ MainWindow::MainWindow(QWidget* parent) :
         Qt::ConnectionType::QueuedConnection);
 
     QString error_message;
-    if (!m_ui->central_widget->configure(NUM_POINTS, ATTRACTION, RADIUS, TIME_STEP,
-            MAX_DISTANCE, MAX_VELOCITY, MAX_START_VELOCITY, MAX_DISTANCE, error_message)) {
+    const NBodyParams params{ ATTRACTION, RADIUS, TIME_STEP, MAX_DISTANCE, MAX_VELOCITY };
+    if (!m_ui->central_widget->configure(NUM_POINTS, params, MAX_START_DISTANCE, MAX_START_VELOCITY,
+            MAX_DISTANCE, error_message)) {
         QMessageBox error_dialog(this);
         error_dialog.setWindowTitle("Error");
         error_dialog.setIcon(QMessageBox::Icon::Critical);

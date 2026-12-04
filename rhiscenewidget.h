@@ -4,6 +4,7 @@
 #include <QRhiWidget>
 #include <cstdint>
 #include <memory>
+#include "nbodyreference.h"
 
 class QRhi;
 class QRhiBuffer;
@@ -19,8 +20,8 @@ public:
     explicit RhiSceneWidget(QWidget* parent = nullptr);
     ~RhiSceneWidget() override;
 
-    bool configure(uint32_t num_points, float attraction, float radius, float time_step,
-        float max_pos, float max_vel, float max_start_vel, float zoom, QString& error_message);
+    bool configure(uint32_t num_points, const NBodyParams& params, float max_start_pos, float max_start_vel,
+        float zoom, QString& error_message);
     void setZoom(float zoom);
 
 signals:
@@ -39,14 +40,11 @@ private:
     std::unique_ptr<QRhiShaderResourceBindings> m_srb;
     std::unique_ptr<QRhiGraphicsPipeline> m_pipeline;
     uint32_t m_num_points = 0;
+    NBodyParams m_params;
+    float m_max_start_pos = 0.0f;
+    float m_max_start_vel = 0.0f;
     float m_zoom = 1.0f;
     bool m_configured = false;
-    float m_attraction = 0.0f;
-    float m_radius = 0.0f;
-    float m_time_step = 0.0f;
-    float m_max_pos = 0.0f;
-    float m_max_vel = 0.0f;
-    float m_max_start_vel = 0.0f;
 };
 
 #endif // RHISCENEWIDGET_H

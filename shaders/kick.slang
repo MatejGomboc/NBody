@@ -6,7 +6,7 @@
 
 [numthreads(128, 1, 1)]
 [shader("compute")]
-void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID) {
+void main(uint3 id : SV_DispatchThreadID) {
     uint i = id.x;
     float pe = 0.0;
     float pec = 0.0;
@@ -30,5 +30,5 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID) {
         float s = length(vel[i]);
         if (s > maxVel) vel[i] = (maxVel / s) * vel[i];
     }
-    pePartial[gid.x * 128u + id.x] = pe + pec;
+    pePartial[i] = pe + pec;
 }
