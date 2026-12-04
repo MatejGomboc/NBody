@@ -7,3 +7,4 @@ initial    E=-1.49639109910315301e+03  (KE=1.938949e+03, PE=-3.435340e+03)  Lz=7
 
   phase     step       dE/|E0|       dL/|L0| dP[quanta]     residual iters   max|x-xref|    ms/step
   start        0     0.000e+00     0.000e+00  0 (exact)    0.000e+00     0             -       0.00
+forward     1000     1.519e-16     0.000e+00  0 (exact)    5.551e-17     5             -     186.62
