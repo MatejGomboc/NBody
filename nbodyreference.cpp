@@ -161,3 +161,68 @@ void NBodyReference::step()
     m_pos = guess;
     m_vel = vnew;
 }
+
+LeapfrogReference::LeapfrogReference(const NBodyParams& params, const NBodyState& state) :
+    m_params(params),
+    m_n(state.size()),
+    m_pos(state.pos),
+    m_vel(state.vel),
+    m_acc(state.pos.size(), 0.0)
+{
+    accelerations();
+}
+
+void LeapfrogReference::accelerations()
+{
+    const double eps2 = m_params.softening * m_params.softening;
+    for (uint32_t i = 0; i < m_n; ++i) {
+        double ax = 0.0, ay = 0.0;
+        for (uint32_t j = 0; j < m_n; ++j) {
+            const double dx = m_pos[2 * j] - m_pos[2 * i];
+            const double dy = m_pos[2 * j + 1] - m_pos[2 * i + 1];
+            const double r2 = dx * dx + dy * dy + eps2;
+            const double f = m_params.attraction / (r2 * std::sqrt(r2));
+            ax += f * dx;
+            ay += f * dy;
+        }
+        m_acc[2 * i] = ax;
+        m_acc[2 * i + 1] = ay;
+    }
+}
+
+void LeapfrogReference::step()
+{
+    const double dt = m_params.time_step;
+    for (size_t k = 0; k < m_vel.size(); ++k) {
+        m_vel[k] += 0.5 * dt * m_acc[k];
+        m_pos[k] += dt * m_vel[k];
+    }
+    accelerations();
+    for (size_t k = 0; k < m_vel.size(); ++k)
+        m_vel[k] += 0.5 * dt * m_acc[k];
+}
+
+double LeapfrogReference::energy() const
+{
+    const double eps2 = m_params.softening * m_params.softening;
+    CompensatedSum e;
+    for (uint32_t i = 0; i < m_n; ++i) {
+        e.add(0.5 * (m_vel[2 * i] * m_vel[2 * i] + m_vel[2 * i + 1] * m_vel[2 * i + 1]));
+        for (uint32_t j = i + 1; j < m_n; ++j) {
+            const double dx = m_pos[2 * i] - m_pos[2 * j];
+            const double dy = m_pos[2 * i + 1] - m_pos[2 * j + 1];
+            e.add(-m_params.attraction / std::sqrt(dx * dx + dy * dy + eps2));
+        }
+    }
+    return e.value();
+}
+
+double LeapfrogReference::momentumMagnitude() const
+{
+    double px = 0.0, py = 0.0;
+    for (uint32_t i = 0; i < m_n; ++i) {
+        px += m_vel[2 * i];
+        py += m_vel[2 * i + 1];
+    }
+    return std::hypot(px, py);
+}

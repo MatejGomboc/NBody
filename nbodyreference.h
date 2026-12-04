@@ -60,4 +60,25 @@ private:
 
 std::vector<Vel128> toFixedPoint(const std::vector<double>& vel, double quantum);
 
+
+// Textbook kick-drift-kick leapfrog (velocity Verlet) in double precision on the CPU, with the same
+// softened potential: the usual baseline, symplectic but not energy-conserving at a fixed step.
+class LeapfrogReference {
+public:
+    LeapfrogReference(const NBodyParams& params, const NBodyState& state);
+    void step();
+    double energy() const;
+    double momentumMagnitude() const; // |sum v|, plain double sum
+    const std::vector<double>& positions() const { return m_pos; }
+
+private:
+    void accelerations();
+
+    NBodyParams m_params;
+    uint32_t m_n;
+    std::vector<double> m_pos;
+    std::vector<double> m_vel;
+    std::vector<double> m_acc;
+};
+
 #endif // NBODYREFERENCE_H

@@ -1,4 +1,7 @@
+#include <QVulkanFunctions>
+#include <QVulkanInstance>
 #include <rhi/qrhi.h>
+#include <rhi/qrhi_platform.h>
 #include <rhi/qshader.h>
 #include <cstddef>
 #include <cstring>
@@ -45,6 +48,16 @@ bool NBodySim2D::init(QRhi* rhi, QRhiCommandBuffer* cb, const NBodyParams& param
     if (!rhi->isFeatureSupported(QRhi::Compute)) {
         error_message = QStringLiteral("The Vulkan device does not support compute shaders.");
         return false;
+    }
+    // The kernels need 64-bit floats and integers. QRhi enables every feature the device supports,
+    // so it is enough to check that these two are supported.
+    if (const auto* nh = static_cast<const QRhiVulkanNativeHandles*>(rhi->nativeHandles()); nh && nh->inst && nh->physDev) {
+        VkPhysicalDeviceFeatures features {};
+        nh->inst->functions()->vkGetPhysicalDeviceFeatures(nh->physDev, &features);
+        if (!features.shaderFloat64 || !features.shaderInt64) {
+            error_message = QStringLiteral("The Vulkan device lacks shaderFloat64 or shaderInt64, which the double-precision kernels need.");
+            return false;
+        }
     }
 
     m_rhi = rhi;

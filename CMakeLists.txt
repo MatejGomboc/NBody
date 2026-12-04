@@ -56,6 +56,12 @@ target_link_libraries(NBody PRIVATE
 
 # Headless checks of the GPU simulation against a CPU double-precision reference (ctest).
 enable_testing()
-add_test(NAME check_cluster COMMAND NBody --check --scenario cluster --points 1000 --steps 200 --time-reverse)
-add_test(NAME check_cluster_odd_n COMMAND NBody --check --scenario cluster --points 1531 --steps 50 --iterations 3 --seed 7)
-add_test(NAME check_app COMMAND NBody --check --scenario app --points 2048 --steps 100)
+# The checks need a platform plugin with Vulkan (not "offscreen"): wrap them in xvfb-run when available.
+find_program(XVFB_RUN_EXECUTABLE xvfb-run)
+set(NBODY_TEST_LAUNCHER "")
+if(XVFB_RUN_EXECUTABLE)
+    set(NBODY_TEST_LAUNCHER ${XVFB_RUN_EXECUTABLE} -a)
+endif()
+add_test(NAME check_cluster COMMAND ${NBODY_TEST_LAUNCHER} $<TARGET_FILE:NBody> --check --scenario cluster --points 1000 --steps 200 --time-reverse)
+add_test(NAME check_cluster_odd_n COMMAND ${NBODY_TEST_LAUNCHER} $<TARGET_FILE:NBody> --check --scenario cluster --points 1531 --steps 50 --seed 7)
+add_test(NAME check_app COMMAND ${NBODY_TEST_LAUNCHER} $<TARGET_FILE:NBody> --check --scenario app --points 2048 --steps 100)

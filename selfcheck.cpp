@@ -24,10 +24,32 @@ struct Scenario {
 };
 
 // "cluster": dimensionless units, G * M_total = 1, radius 1, crossing time ~1.
-Scenario clusterScenario(uint32_t n, uint32_t seed, double dt, uint32_t iterations)
+Scenario clusterScenario(uint32_t n, uint32_t seed, double dt, uint32_t iterations, double softening, double virial, double rotation)
 {
     const double g = 1.0 / n;
-    return { { g, 0.01, dt > 0.0 ? dt : 1e-3, iterations }, makeCluster(n, 1.0, g, 0.3, 0.3, seed) };
+    return { { g, softening, dt > 0.0 ? dt : 1e-3, iterations }, makeCluster(n, 1.0, g, virial, rotation, seed) };
+}
+
+// "merger": two such clusters of n/2 points each, 4 radii apart, falling towards each other on an
+// off-centre orbit (total mass 1).
+Scenario mergerScenario(uint32_t n, uint32_t seed, double dt, uint32_t iterations, double softening, double virial, double rotation)
+{
+    const double g = 1.0 / n;
+    const uint32_t half = n / 2;
+    const NBodyState a = makeCluster(half, 0.5, g, virial, rotation, seed);
+    const NBodyState b = makeCluster(n - half, 0.5, g, virial, -rotation, seed + 1000003u);
+    NBodyState s;
+    auto append = [&](const NBodyState& c, double ox, double oy, double vx, double vy) {
+        for (uint32_t i = 0; i < c.size(); ++i) {
+            s.pos.push_back(c.pos[2 * i] + ox);
+            s.pos.push_back(c.pos[2 * i + 1] + oy);
+            s.vel.push_back(c.vel[2 * i] + vx);
+            s.vel.push_back(c.vel[2 * i + 1] + vy);
+        }
+    };
+    append(a, -1.0, -0.3, 0.25, 0.0);
+    append(b, 1.0, 0.3, -0.25, 0.0);
+    return { { g, softening, dt > 0.0 ? dt : 1e-3, iterations }, s };
 }
 
 // "app": the GUI's star cluster in light years, years and solar masses.
@@ -171,12 +193,17 @@ int runSelfCheck(const QStringList& arguments)
     parser.addHelpOption();
     parser.addOptions({
         { QStringLiteral("check"), QStringLiteral("Run this check instead of the GUI.") },
-        { QStringLiteral("scenario"), QStringLiteral("cluster (dimensionless, default) or app (the GUI's star cluster)."), QStringLiteral("name"), QStringLiteral("cluster") },
+        { QStringLiteral("scenario"), QStringLiteral("cluster (dimensionless, G M = 1, R = 1; default), merger (two clusters) or app (the GUI's star cluster)."), QStringLiteral("name"), QStringLiteral("cluster") },
         { QStringLiteral("points"), QStringLiteral("Number of point masses (default 1024)."), QStringLiteral("n"), QStringLiteral("1024") },
         { QStringLiteral("steps"), QStringLiteral("Number of steps (default 200)."), QStringLiteral("n"), QStringLiteral("200") },
         { QStringLiteral("reports"), QStringLiteral("Number of measurements during the run (default 10)."), QStringLiteral("n"), QStringLiteral("10") },
         { QStringLiteral("iterations"), QStringLiteral("Maximum fixed-point iterations per step; the GPU stops early at an exact fixed point (default 8)."), QStringLiteral("n"), QStringLiteral("8") },
         { QStringLiteral("dt"), QStringLiteral("Time step (default: the scenario's)."), QStringLiteral("t"), QStringLiteral("0") },
+        { QStringLiteral("virial"), QStringLiteral("cluster/merger: initial kinetic / |potential| energy (default 0.3)."), QStringLiteral("q"), QStringLiteral("0.3") },
+        { QStringLiteral("rotation"), QStringLiteral("cluster/merger: rotation, fraction of the circular speed (default 0.3)."), QStringLiteral("f"), QStringLiteral("0.3") },
+        { QStringLiteral("softening"), QStringLiteral("cluster/merger: Plummer softening length (default 0.01)."), QStringLiteral("eps"), QStringLiteral("0.01") },
+        { QStringLiteral("snapshots"), QStringLiteral("Write the positions at every measurement to DIR/snap_<step>.csv."), QStringLiteral("dir") },
+        { QStringLiteral("leapfrog"), QStringLiteral("Also run a textbook double-precision leapfrog on the CPU and report its energy error (small N).") },
         { QStringLiteral("seed"), QStringLiteral("Seed of the initial conditions (default 1)."), QStringLiteral("n"), QStringLiteral("1") },
         { QStringLiteral("reference"), QStringLiteral("CPU double-precision reference run: auto (up to 2048 points), on, off."), QStringLiteral("mode"), QStringLiteral("auto") },
         { QStringLiteral("time-reverse"), QStringLiteral("After the run, reverse all velocities, run as many steps back and compare with the start.") },
@@ -191,12 +218,19 @@ int runSelfCheck(const QStringList& arguments)
     const uint32_t iterations = parser.value(QStringLiteral("iterations")).toUInt();
     const double dt = parser.value(QStringLiteral("dt")).toDouble();
     const uint32_t seed = parser.value(QStringLiteral("seed")).toUInt();
-    if (steps == 0 || iterations == 0 || (scenario_name != QLatin1String("cluster") && scenario_name != QLatin1String("app"))) {
+    if (steps == 0 || iterations == 0 || (scenario_name != QLatin1String("cluster") && scenario_name != QLatin1String("merger") && scenario_name != QLatin1String("app"))) {
         std::fprintf(stderr, "Invalid arguments; see --check --help.\n");
         return 2;
     }
+    const double virial = parser.value(QStringLiteral("virial")).toDouble();
+    const double rotation = parser.value(QStringLiteral("rotation")).toDouble();
+    const double softening = parser.value(QStringLiteral("softening")).toDouble();
     auto makeScenario = [&](uint32_t n) {
-        return scenario_name == QLatin1String("app") ? appScenario(n, seed, dt, iterations) : clusterScenario(n, seed, dt, iterations);
+        if (scenario_name == QLatin1String("app"))
+            return appScenario(n, seed, dt, iterations);
+        if (scenario_name == QLatin1String("merger"))
+            return mergerScenario(n, seed, dt, iterations, softening, virial, rotation);
+        return clusterScenario(n, seed, dt, iterations, softening, virial, rotation);
     };
 
     QVulkanInstance inst;
@@ -276,6 +310,14 @@ int runSelfCheck(const QStringList& arguments)
     if (reference)
         ref = std::make_unique<NBodyReference>(sc.params, sc.state, quantum);
 
+    std::unique_ptr<LeapfrogReference> leap;
+    double leap_e0 = 0.0;
+    if (parser.isSet(QStringLiteral("leapfrog"))) {
+        leap = std::make_unique<LeapfrogReference>(sc.params, sc.state);
+        leap_e0 = leap->energy();
+    }
+    const QString snapshot_dir = parser.value(QStringLiteral("snapshots"));
+
     std::unique_ptr<QFile> csv_file;
     std::unique_ptr<QTextStream> csv;
     if (parser.isSet(QStringLiteral("csv"))) {
@@ -285,7 +327,7 @@ int runSelfCheck(const QStringList& arguments)
             return 2;
         }
         csv = std::make_unique<QTextStream>(csv_file.get());
-        *csv << "phase,step,time,rel_energy_error,rel_angular_error,dpx_quanta,dpy_quanta,max_residual,iterations_used,ref_max_dev,ms_per_step,kinetic,potential\n";
+        *csv << "phase,step,time,rel_energy_error,rel_angular_error,dpx_quanta,dpy_quanta,max_residual,iterations_used,ref_max_dev,ms_per_step,kinetic,potential,leapfrog_rel_energy_error,leapfrog_momentum\n";
         csv->setRealNumberPrecision(17);
     }
 
@@ -300,6 +342,23 @@ int runSelfCheck(const QStringList& arguments)
 
     std::printf("\n%7s %8s %13s %13s %10s %12s %5s %13s %10s\n", "phase", "step", "dE/|E0|", "dL/|L0|", "dP[quanta]", "residual", "iters", "max|x-xref|", "ms/step");
     auto report = [&](const char* phase, uint32_t step_no, double ms, double ref_dev) {
+        double leap_de = NAN, leap_p = NAN;
+        if (leap && qstrcmp(phase, "reverse") != 0) {
+            leap_de = (leap->energy() - leap_e0) / std::fabs(leap_e0);
+            leap_p = leap->momentumMagnitude();
+        }
+        if (!snapshot_dir.isEmpty()) {
+            std::vector<double> p;
+            if (!readBack(rhi.get(), sim.positionBuffer(), p, 2 * static_cast<size_t>(n)))
+                return false;
+            QFile f(QStringLiteral("%1/snap_%2.csv").arg(snapshot_dir).arg(step_no, 7, 10, QLatin1Char('0')));
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
+                return false;
+            QTextStream ts(&f);
+            ts.setRealNumberPrecision(9);
+            for (uint32_t i = 0; i < n; ++i)
+                ts << p[2 * i] << ',' << p[2 * i + 1] << '\n';
+        }
         GpuInvariants inv;
         if (!measure(rhi.get(), sim, inv))
             return false;
@@ -319,11 +378,13 @@ int runSelfCheck(const QStringList& arguments)
             std::snprintf(ref_text, sizeof(ref_text), "%.3e", ref_dev);
         const QString dp = (dpx == 0 && dpy == 0) ? QStringLiteral("0 (exact)") : i128String(dpx) + QLatin1Char(',') + i128String(dpy);
         std::printf("%7s %8u %13.3e %13.3e %10s %12.3e %5d %13s %10.2f\n", phase, step_no, de, dl, qPrintable(dp), res, used, ref_text, ms);
+        if (leap && !std::isnan(leap_de))
+            std::printf("%7s %8s %13.3e   (CPU leapfrog: dE/|E0|; |P| = %.3e)\n", "", "", leap_de, leap_p);
         std::fflush(stdout);
         if (csv)
             *csv << phase << ',' << step_no << ',' << step_no * sc.params.time_step << ',' << de << ',' << dl << ','
                  << i128String(dpx) << ',' << i128String(dpy) << ',' << res << ',' << used << ',' << ref_dev << ',' << ms << ','
-                 << inv.kinetic << ',' << inv.potential << '\n';
+                 << inv.kinetic << ',' << inv.potential << ',' << leap_de << ',' << leap_p << '\n';
         return true;
     };
     if (!report("start", 0, 0.0, reference ? 0.0 : -1.0))
@@ -336,6 +397,9 @@ int runSelfCheck(const QStringList& arguments)
         if (!runSteps(rhi.get(), sim, target - done, ms))
             return 2;
         double ref_dev = -1.0;
+        if (leap)
+            for (uint32_t s = done; s < target; ++s)
+                leap->step();
         if (ref) {
             for (uint32_t s = done; s < target; ++s)
                 ref->step();
