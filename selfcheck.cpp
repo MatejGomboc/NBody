@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <numbers>
 #include "nbodysim2d.h"
 #include "selfcheck.h"
 #include "simconfig.h"
@@ -63,6 +64,64 @@ Scenario galaxyScenario(uint32_t n, uint32_t seed, double dt, uint32_t iteration
     p.halo_gm = halo_mass;
     p.halo_radius = halo_radius;
     return { p, makeGalaxy(n, rd, toomre_q, p, seed) };
+}
+
+// "galaxies": a cluster of k disc galaxies. Each is an exponential disc (G * M_disc = 1) inside its own
+// live halo of as many particles (a hot uniform disc of radius 2.5), set spinning either way and placed at
+// random in a fixed Plummer cluster halo on bound orbits at 30-80% of the local circular speed.
+Scenario galaxiesScenario(uint32_t n, uint32_t k, uint32_t seed, double dt, uint32_t iterations, double softening, double cluster_mass,
+                          double cluster_radius, double toomre_q)
+{
+    const uint32_t per = n / k, nd = per / 2, nh = per - nd;
+    NBodyParams p{ 1.0 / nd, softening, dt > 0.0 ? dt : 4e-3, iterations };
+    std::mt19937_64 gen(seed);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    std::vector<double> centres;
+    while (centres.size() < 2 * k) {
+        const double r = 0.85 * cluster_radius * std::sqrt(uni(gen)), phi = 2.0 * std::numbers::pi * uni(gen);
+        const double x = r * std::cos(phi), y = r * std::sin(phi);
+        bool ok = true;
+        for (size_t c = 0; c < centres.size(); c += 2)
+            ok = ok && std::hypot(x - centres[c], y - centres[c + 1]) > 5.0;
+        if (ok) {
+            centres.push_back(x);
+            centres.push_back(y);
+        }
+    }
+    const double gm_gal = 2.0, gm_all = gm_gal * k; // disc + halo of each galaxy
+    NBodyState s;
+    double mvx = 0.0, mvy = 0.0;
+    for (uint32_t g = 0; g < k; ++g) {
+        const NBodyState halo = makeCluster(nh, 2.5, p.attraction, 0.5, 0.0, seed * 7919u + g);
+        NBodyParams pd = p;
+        pd.halo_gm = 0.0;
+        const NBodyState disc = makeGalaxy(nd, 0.3, toomre_q, pd, seed * 104729u + g, halo.pos);
+        const double cx = centres[2 * g], cy = centres[2 * g + 1], r = std::hypot(cx, cy);
+        const double vc2 = cluster_mass * r * r / std::pow(r * r + cluster_radius * cluster_radius, 1.5)
+            + gm_all * r * r / std::pow(r * r + 0.25 * cluster_radius * cluster_radius, 1.5);
+        const double speed = (0.3 + 0.5 * uni(gen)) * std::sqrt(vc2), dir = 2.0 * std::numbers::pi * uni(gen);
+        const double bvx = speed * std::cos(dir), bvy = speed * std::sin(dir);
+        const double tilt = 2.0 * std::numbers::pi * uni(gen), ct = std::cos(tilt), st = std::sin(tilt);
+        const double spin = g % 2 == 0 ? 1.0 : -1.0; // mirror every other galaxy: it turns the other way
+        for (const NBodyState* part : { &disc, &halo })
+            for (uint32_t i = 0; i < part->size(); ++i) {
+                const double x = part->pos[2 * i], y = spin * part->pos[2 * i + 1];
+                const double vx = part->vel[2 * i], vy = spin * part->vel[2 * i + 1];
+                s.pos.push_back(cx + ct * x - st * y);
+                s.pos.push_back(cy + st * x + ct * y);
+                s.vel.push_back(bvx + ct * vx - st * vy);
+                s.vel.push_back(bvy + st * vx + ct * vy);
+                mvx += s.vel[s.vel.size() - 2];
+                mvy += s.vel.back();
+            }
+    }
+    for (size_t i = 0; i < s.vel.size(); i += 2) {
+        s.vel[i] -= mvx / s.size();
+        s.vel[i + 1] -= mvy / s.size();
+    }
+    p.halo_gm = cluster_mass;
+    p.halo_radius = cluster_radius;
+    return { p, s };
 }
 
 // "app": the GUI's star cluster in light years, years and solar masses.
@@ -405,7 +464,7 @@ int runSelfCheck(const QStringList& arguments)
     parser.addHelpOption();
     parser.addOptions({
         { QStringLiteral("check"), QStringLiteral("Run this check instead of the GUI.") },
-        { QStringLiteral("scenario"), QStringLiteral("cluster (dimensionless, G M = 1, R = 1; default), merger (two clusters), galaxy (stellar disc in a fixed halo) or app (the GUI's star cluster)."), QStringLiteral("name"), QStringLiteral("cluster") },
+        { QStringLiteral("scenario"), QStringLiteral("cluster (dimensionless, G M = 1, R = 1; default), merger (two clusters), galaxy (stellar disc in a fixed halo), galaxies (a cluster of galaxies) or app (the GUI's star cluster)."), QStringLiteral("name"), QStringLiteral("cluster") },
         { QStringLiteral("points"), QStringLiteral("Number of point masses (default 1024)."), QStringLiteral("n"), QStringLiteral("1024") },
         { QStringLiteral("steps"), QStringLiteral("Number of steps (default 200)."), QStringLiteral("n"), QStringLiteral("200") },
         { QStringLiteral("reports"), QStringLiteral("Number of measurements during the run (default 10)."), QStringLiteral("n"), QStringLiteral("10") },
@@ -427,6 +486,7 @@ int runSelfCheck(const QStringList& arguments)
         { QStringLiteral("halo-radius"), QStringLiteral("galaxy: core radius of the halo (default 1)."), QStringLiteral("a"), QStringLiteral("1") },
         { QStringLiteral("toomre"), QStringLiteral("galaxy: Toomre Q of the disc (default 1.2)."), QStringLiteral("q"), QStringLiteral("1.2") },
         { QStringLiteral("scale-length"), QStringLiteral("galaxy: exponential scale length of the disc (default 0.3)."), QStringLiteral("rd"), QStringLiteral("0.3") },
+        { QStringLiteral("galaxies"), QStringLiteral("galaxies: number of galaxies in the cluster (default 6); the cluster halo is --halo-mass (default 30) and --halo-radius (default 10)."), QStringLiteral("k"), QStringLiteral("6") },
         { QStringLiteral("lyapunov"), QStringLiteral("Measure the largest Lyapunov exponent (Benettin's method): a second copy perturbed by D0 in phase space, "
                                                      "renormalised every --report-every steps (default 20)."), QStringLiteral("d0") },
         { QStringLiteral("report-every"), QStringLiteral("Measure (and checkpoint) every N steps instead of --reports times."), QStringLiteral("n") },
@@ -439,7 +499,7 @@ int runSelfCheck(const QStringList& arguments)
     const uint32_t iterations = parser.value(QStringLiteral("iterations")).toUInt();
     const double dt = parser.value(QStringLiteral("dt")).toDouble();
     const uint32_t seed = parser.value(QStringLiteral("seed")).toUInt();
-    if (steps == 0 || iterations == 0 || (scenario_name != QLatin1String("cluster") && scenario_name != QLatin1String("merger") && scenario_name != QLatin1String("galaxy") && scenario_name != QLatin1String("app"))) {
+    if (steps == 0 || iterations == 0 || (scenario_name != QLatin1String("cluster") && scenario_name != QLatin1String("merger") && scenario_name != QLatin1String("galaxy") && scenario_name != QLatin1String("galaxies") && scenario_name != QLatin1String("app"))) {
         std::fprintf(stderr, "Invalid arguments; see --check --help.\n");
         return 2;
     }
@@ -451,6 +511,12 @@ int runSelfCheck(const QStringList& arguments)
             return appScenario(n, seed, dt, iterations);
         if (scenario_name == QLatin1String("merger"))
             return mergerScenario(n, seed, dt, iterations, softening, virial, rotation);
+        if (scenario_name == QLatin1String("galaxies"))
+            return galaxiesScenario(n, std::max(1u, parser.value(QStringLiteral("galaxies")).toUInt()), seed, dt, iterations,
+                parser.isSet(QStringLiteral("softening")) ? softening : 0.02,
+                parser.isSet(QStringLiteral("halo-mass")) ? parser.value(QStringLiteral("halo-mass")).toDouble() : 30.0,
+                parser.isSet(QStringLiteral("halo-radius")) ? parser.value(QStringLiteral("halo-radius")).toDouble() : 10.0,
+                parser.value(QStringLiteral("toomre")).toDouble());
         if (scenario_name == QLatin1String("galaxy"))
             return galaxyScenario(n, seed, dt, iterations, parser.isSet(QStringLiteral("softening")) ? softening : 0.015,
                 parser.value(QStringLiteral("halo-mass")).toDouble(), parser.value(QStringLiteral("halo-radius")).toDouble(),
@@ -536,7 +602,7 @@ int runSelfCheck(const QStringList& arguments)
     }
     const QString ref_mode = parser.value(QStringLiteral("reference"));
     // The CPU comparisons start from t = 0 and cannot be resumed; they do not model the galaxy's halo.
-    const bool no_cpu = resume || scenario_name == QLatin1String("galaxy");
+    const bool no_cpu = resume || scenario_name.startsWith(QLatin1String("galax"));
     const bool reference = !no_cpu && (ref_mode == QLatin1String("on") || (ref_mode == QLatin1String("auto") && n <= 2048));
     std::optional<Scenario> sc;
     NBodySim2D sim;

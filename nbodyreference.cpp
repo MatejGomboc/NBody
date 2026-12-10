@@ -231,7 +231,8 @@ double LeapfrogReference::momentumMagnitude() const
     return std::hypot(px, py);
 }
 
-NBodyState makeGalaxy(uint32_t n, double scale_length, double toomre_q, const NBodyParams& params, uint32_t seed)
+NBodyState makeGalaxy(uint32_t n, double scale_length, double toomre_q, const NBodyParams& params, uint32_t seed,
+                      const std::vector<double>& extra_pos)
 {
     const double rd = scale_length;
     const double rmax = 5.0 * rd;
@@ -263,6 +264,13 @@ NBodyState makeGalaxy(uint32_t n, double scale_length, double toomre_q, const NB
         double fx = 0.0, fy = 0.0;
         for (uint32_t j = 0; j < n; ++j) {
             const double dx = x - s.pos[2 * j], dy = y - s.pos[2 * j + 1];
+            const double r2 = dx * dx + dy * dy + eps2;
+            const double w = params.attraction / (r2 * std::sqrt(r2));
+            fx -= w * dx;
+            fy -= w * dy;
+        }
+        for (size_t j = 0; j < extra_pos.size(); j += 2) {
+            const double dx = x - extra_pos[j], dy = y - extra_pos[j + 1];
             const double r2 = dx * dx + dy * dy + eps2;
             const double w = params.attraction / (r2 * std::sqrt(r2));
             fx -= w * dx;

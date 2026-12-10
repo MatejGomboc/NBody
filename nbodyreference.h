@@ -39,7 +39,9 @@ NBodyState makeCluster(uint32_t n, double radius, double attraction, double viri
 // A 2D disc galaxy: n stars in an exponential disc (scale length scale_length, G * M_disc = 1,
 // truncated at 5 scale lengths) inside the fixed halo of params, on near-circular orbits with the
 // radial velocity dispersion set by Toomre's stability parameter Q (1 = marginally stable).
-NBodyState makeGalaxy(uint32_t n, double scale_length, double toomre_q, const NBodyParams& params, uint32_t seed);
+// extra_pos: further points of the same mass (a live halo, for example) whose gravity the disc feels.
+NBodyState makeGalaxy(uint32_t n, double scale_length, double toomre_q, const NBodyParams& params, uint32_t seed,
+                      const std::vector<double>& extra_pos = {});
 
 // The velocity represented by one unit of the 128-bit fixed point: a power of two leaving 87 fraction
 // bits below the scale of the problem's speeds and 40 bits of headroom above it.
