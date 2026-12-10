@@ -37,7 +37,7 @@ void main(uint3 id : SV_DispatchThreadID)
     const double2 v = velToDouble(vel[i], P.vQuantum);
     Diag r;
     r.kinetic = 0.5 * dot(v, v);
-    r.potential = sum + comp;
+    r.potential = (sum + comp) - P.haloGM / sqrt(dot(xi, xi) + P.haloA2); // halo: the whole term, it does not move
     r.angular = xi.x * v.y - xi.y * v.x;
     r.pad = 0.0;
     diag[i] = r;

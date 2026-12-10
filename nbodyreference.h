@@ -11,6 +11,8 @@ struct NBodyParams {
     double softening = 0.0;   // Plummer softening length (> 0)
     double time_step = 0.0;
     uint32_t iterations = 8;  // maximum fixed-point iterations of the implicit step
+    double halo_gm = 0.0;     // optional fixed Plummer halo at the origin: G * M (0 = none)
+    double halo_radius = 1.0; // and its core radius
 };
 
 // Interleaved (x, y) positions and velocities, double precision.
@@ -33,6 +35,11 @@ struct NBodyInvariants {
 // kinetic energy = virial_ratio * |potential energy| (estimated analytically), zero mean velocity,
 // plus a solid-body rotation with the given fraction of the circular speed.
 NBodyState makeCluster(uint32_t n, double radius, double attraction, double virial_ratio, double rotation, uint32_t seed);
+
+// A 2D disc galaxy: n stars in an exponential disc (scale length scale_length, G * M_disc = 1,
+// truncated at 5 scale lengths) inside the fixed halo of params, on near-circular orbits with the
+// radial velocity dispersion set by Toomre's stability parameter Q (1 = marginally stable).
+NBodyState makeGalaxy(uint32_t n, double scale_length, double toomre_q, const NBodyParams& params, uint32_t seed);
 
 // The velocity represented by one unit of the 128-bit fixed point: a power of two leaving 87 fraction
 // bits below the scale of the problem's speeds and 40 bits of headroom above it.

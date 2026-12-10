@@ -77,6 +77,14 @@ void main(uint3 id : SV_DispatchThreadID, uint3 lid : SV_GroupThreadID)
         return;
     if (fmax >= SPLIT_MAX)
         InterlockedOr(flags[OVERFLOW_FLAG], 1u);
+    // The fixed halo: the same discrete-gradient term with the halo centre at the origin, x_j = x'_j = 0.
+    if (P.haloGM > 0.0) {
+        const double s = sqrt(dot(xi, xi) + P.haloA2);
+        const double sn = sqrt(dot(xni, xni) + P.haloA2);
+        const double2 f = (-P.haloGM * P.dt * P.vScale / ((s + sn) * s * sn)) * (xi + xni);
+        ax = i128Add(ax, i128FromDouble(f.x, 1.0));
+        ay = i128Add(ay, i128FromDouble(f.y, 1.0));
+    }
     const Vel128 v = vel[i];
     Vel128 vn;
     vn.x = i128Add(v.x, ax);

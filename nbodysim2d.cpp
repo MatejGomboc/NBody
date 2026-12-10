@@ -22,12 +22,13 @@ struct SimParams {
     double vScale;
     double splitHiA, splitHiB;
     double splitLoA, splitLoB;
+    double haloGM, haloA2;
     uint32_t n;
     uint32_t pad;
 };
 static_assert(offsetof(SimParams, vScale) == 32);
-static_assert(offsetof(SimParams, n) == 72);
-static_assert(sizeof(SimParams) == 80);
+static_assert(offsetof(SimParams, n) == 88);
+static_assert(sizeof(SimParams) == 96);
 
 }
 
@@ -153,7 +154,7 @@ bool NBodySim2D::initExact(QRhi* rhi, QRhiCommandBuffer* cb, const NBodyParams& 
     }
 
     const SimParams sp{ params.time_step, params.attraction, params.softening * params.softening, m_quantum, 1.0 / m_quantum,
-        0x1.8p98, 0x1.8p98, 0x1.8p52, 0x1.8p52, n, 0 };
+        0x1.8p98, 0x1.8p98, 0x1.8p52, 0x1.8p52, params.halo_gm, params.halo_radius * params.halo_radius, n, 0 };
     std::vector<float> render(2 * static_cast<size_t>(n));
     for (size_t i = 0; i < render.size(); ++i)
         render[i] = static_cast<float>(pos[i]);

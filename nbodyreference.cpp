@@ -69,7 +69,9 @@ double velocityQuantum(const NBodyState& state, const NBodyParams& params)
         vmax = std::max(vmax, std::hypot(state.vel[i], state.vel[i + 1]));
     // Speed a point gains falling from rest onto all the others at the softening length.
     const double vfall = std::sqrt(2.0 * params.attraction * state.size() / params.softening);
-    const double scale = std::max({ vmax, vfall, 1e-300 });
+    // and falling from infinity to the centre of the halo
+    const double vhalo = params.halo_gm > 0.0 ? std::sqrt(2.0 * params.halo_gm / params.halo_radius) : 0.0;
+    const double scale = std::max({ vmax, vfall, vhalo, 1e-300 });
     return std::ldexp(1.0, static_cast<int>(std::ceil(std::log2(scale))) - 87);
 }
 
@@ -96,6 +98,8 @@ NBodyInvariants computeInvariants(const std::vector<double>& pos, const std::vec
         const double vy = toDouble(iy, quantum);
         ke.add(0.5 * (vx * vx + vy * vy));
         lz.add(pos[2 * i] * vy - pos[2 * i + 1] * vx);
+        if (params.halo_gm > 0.0)
+            pe.add(-params.halo_gm / std::sqrt(pos[2 * i] * pos[2 * i] + pos[2 * i + 1] * pos[2 * i + 1] + params.halo_radius * params.halo_radius));
         for (size_t j = i + 1; j < n; ++j) {
             const double dx = pos[2 * i] - pos[2 * j];
             const double dy = pos[2 * i + 1] - pos[2 * j + 1];
@@ -225,4 +229,119 @@ double LeapfrogReference::momentumMagnitude() const
         py += m_vel[2 * i + 1];
     }
     return std::hypot(px, py);
+}
+
+NBodyState makeGalaxy(uint32_t n, double scale_length, double toomre_q, const NBodyParams& params, uint32_t seed)
+{
+    const double rd = scale_length;
+    const double rmax = 5.0 * rd;
+    const double gm_disc = params.attraction * n;
+    const double eps2 = params.softening * params.softening;
+    const double a2 = params.halo_radius * params.halo_radius;
+    std::mt19937_64 gen(seed);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    std::normal_distribution<double> normal(0.0, 1.0);
+
+    // Positions: surface density proportional to exp(-R / rd), i.e. R ~ Gamma(2, rd), truncated.
+    NBodyState s;
+    s.pos.resize(2 * static_cast<size_t>(n));
+    s.vel.assign(2 * static_cast<size_t>(n), 0.0);
+    for (uint32_t i = 0; i < n; ++i) {
+        double r;
+        do
+            r = -rd * std::log((1.0 - uni(gen)) * (1.0 - uni(gen)));
+        while (r > rmax);
+        const double phi = 2.0 * std::numbers::pi * uni(gen);
+        s.pos[2 * i] = r * std::cos(phi);
+        s.pos[2 * i + 1] = r * std::sin(phi);
+    }
+
+    // Circular speed from the actual softened forces of the sample plus the halo: v_c^2 = -R F.R / R.
+    std::vector<double> vc2(n), radius(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        const double x = s.pos[2 * i], y = s.pos[2 * i + 1];
+        double fx = 0.0, fy = 0.0;
+        for (uint32_t j = 0; j < n; ++j) {
+            const double dx = x - s.pos[2 * j], dy = y - s.pos[2 * j + 1];
+            const double r2 = dx * dx + dy * dy + eps2;
+            const double w = params.attraction / (r2 * std::sqrt(r2));
+            fx -= w * dx;
+            fy -= w * dy;
+        }
+        const double h2 = x * x + y * y + a2;
+        const double wh = params.halo_gm / (h2 * std::sqrt(h2));
+        fx -= wh * x;
+        fy -= wh * y;
+        radius[i] = std::hypot(x, y);
+        vc2[i] = std::max(0.0, -(fx * x + fy * y));
+    }
+
+    // Smooth profiles in equal-count radial bins: v_c^2, Omega^2, kappa^2, sigma_R^2.
+    std::vector<uint32_t> order(n);
+    for (uint32_t i = 0; i < n; ++i)
+        order[i] = i;
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return radius[a] < radius[b]; });
+    const uint32_t bins = std::clamp(n / 64u, 8u, 64u);
+    std::vector<double> rb(bins), v2b(bins), kap2(bins), sig2(bins);
+    for (uint32_t b = 0; b < bins; ++b) {
+        const uint32_t lo = b * n / bins, hi = (b + 1) * n / bins;
+        double sr = 0.0, sv = 0.0;
+        for (uint32_t k = lo; k < hi; ++k) {
+            sr += radius[order[k]];
+            sv += vc2[order[k]];
+        }
+        rb[b] = sr / (hi - lo);
+        v2b[b] = sv / (hi - lo);
+    }
+    const double norm = 1.0 / (1.0 - 6.0 * std::exp(-5.0)); // the truncated disc still has mass gm_disc
+    for (uint32_t b = 0; b < bins; ++b) {
+        const uint32_t p = b == 0 ? 0 : b - 1, q = b + 1 == bins ? b : b + 1;
+        const double om2 = v2b[b] / (rb[b] * rb[b]);
+        const double om2p = v2b[p] / (rb[p] * rb[p]), om2q = v2b[q] / (rb[q] * rb[q]);
+        const double dom2 = (om2q - om2p) / (rb[q] - rb[p]);
+        kap2[b] = std::max(rb[b] * dom2 + 4.0 * om2, 0.25 * om2);
+        const double gsigma = norm * gm_disc / (2.0 * std::numbers::pi * rd * rd) * std::exp(-rb[b] / rd);
+        const double sigma_r = std::min(toomre_q * 3.36 * gsigma / std::sqrt(kap2[b]), std::sqrt(v2b[b]));
+        sig2[b] = sigma_r * sigma_r;
+    }
+    auto interp = [&](const std::vector<double>& f, double r) {
+        if (r <= rb.front())
+            return f.front();
+        if (r >= rb.back())
+            return f.back();
+        const size_t k = static_cast<size_t>(std::upper_bound(rb.begin(), rb.end(), r) - rb.begin());
+        const double t = (r - rb[k - 1]) / (rb[k] - rb[k - 1]);
+        return f[k - 1] + t * (f[k] - f[k - 1]);
+    };
+
+    // Velocities: epicyclic approximation with asymmetric drift,
+    // <v_phi>^2 = v_c^2 + sigma_R^2 (1 - kappa^2 / (4 Omega^2) + d ln(Sigma sigma_R^2) / d ln R).
+    double mvx = 0.0, mvy = 0.0, mx = 0.0, my = 0.0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const double r = std::max(radius[i], 1e-6 * rd);
+        const double v2 = interp(v2b, r), k2 = interp(kap2, r), s2 = interp(sig2, r);
+        const double om2 = v2 / (r * r);
+        const double h = 0.05 * r;
+        const double dls2 = (std::log(std::max(interp(sig2, r + h), 1e-300)) - std::log(std::max(interp(sig2, std::max(r - h, 1e-9)), 1e-300))) / (std::log(r + h) - std::log(std::max(r - h, 1e-9)));
+        const double drift = 1.0 - k2 / (4.0 * om2) - r / rd + dls2;
+        const double vphi_mean = std::sqrt(std::max(v2 + s2 * drift, 0.0));
+        const double sig_r = std::sqrt(s2);
+        const double sig_phi = sig_r * std::sqrt(k2 / (4.0 * om2));
+        const double vr = sig_r * normal(gen);
+        const double vphi = vphi_mean + sig_phi * normal(gen);
+        const double c = s.pos[2 * i] / r, sn = s.pos[2 * i + 1] / r;
+        s.vel[2 * i] = vr * c - vphi * sn;
+        s.vel[2 * i + 1] = vr * sn + vphi * c;
+        mvx += s.vel[2 * i];
+        mvy += s.vel[2 * i + 1];
+        mx += s.pos[2 * i];
+        my += s.pos[2 * i + 1];
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        s.vel[2 * i] -= mvx / n;
+        s.vel[2 * i + 1] -= mvy / n;
+        s.pos[2 * i] -= mx / n;
+        s.pos[2 * i + 1] -= my / n;
+    }
+    return s;
 }

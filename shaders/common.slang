@@ -21,6 +21,11 @@ struct SimParams {
     // time, so no compiler can fold the rounding away (slangc does fold (f + C) - C for a literal C).
     double splitHiA, splitHiB; // 1.5 * 2^98
     double splitLoA, splitLoB; // 1.5 * 2^52
+    // Optional fixed halo: a Plummer sphere of G*M = haloGM and core radius sqrt(haloA2) at the origin
+    // (0 = none). It acts like one extra, immovable point, so energy and angular momentum stay conserved;
+    // linear momentum is then exchanged with the halo and is not.
+    double haloGM;
+    double haloA2;
     uint n;          // number of points
     uint pad;
 };

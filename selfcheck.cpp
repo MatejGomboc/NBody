@@ -55,6 +55,16 @@ Scenario mergerScenario(uint32_t n, uint32_t seed, double dt, uint32_t iteration
     return { { g, softening, dt > 0.0 ? dt : 1e-3, iterations }, s };
 }
 
+// "galaxy": an exponential stellar disc (G * M_disc = 1, scale length rd) in a fixed Plummer halo.
+Scenario galaxyScenario(uint32_t n, uint32_t seed, double dt, uint32_t iterations, double softening, double halo_mass, double halo_radius,
+                        double toomre_q, double rd)
+{
+    NBodyParams p{ 1.0 / n, softening, dt > 0.0 ? dt : 4e-3, iterations };
+    p.halo_gm = halo_mass;
+    p.halo_radius = halo_radius;
+    return { p, makeGalaxy(n, rd, toomre_q, p, seed) };
+}
+
 // "app": the GUI's star cluster in light years, years and solar masses.
 Scenario appScenario(uint32_t n, uint32_t seed, double dt, uint32_t iterations)
 {
@@ -191,7 +201,7 @@ QString i128String(i128 v)
 // velocities and the previous step's mean acceleration, so a resumed run continues bit for bit as
 // if it had never stopped. It also keeps the starting invariants, so errors stay relative to t = 0.
 struct CheckpointHeader {
-    char magic[8] = { 'N', 'B', 'O', 'D', 'Y', 'C', 'K', '1' };
+    char magic[8] = { 'N', 'B', 'O', 'D', 'Y', 'C', 'K', '2' };
     uint32_t n = 0;
     uint32_t iterations = 0;
     uint64_t step = 0;
@@ -199,6 +209,7 @@ struct CheckpointHeader {
     double kinetic0 = 0.0, potential0 = 0.0, angular0 = 0.0;
     uint64_t px0[2] = {}, py0[2] = {}; // lo, hi
     double worst_energy = 0.0;
+    double halo_gm = 0.0, halo_radius = 1.0;
     uint32_t momentum_exact = 1, overflow = 0;
     char scenario[16] = {};
 };
@@ -394,7 +405,7 @@ int runSelfCheck(const QStringList& arguments)
     parser.addHelpOption();
     parser.addOptions({
         { QStringLiteral("check"), QStringLiteral("Run this check instead of the GUI.") },
-        { QStringLiteral("scenario"), QStringLiteral("cluster (dimensionless, G M = 1, R = 1; default), merger (two clusters) or app (the GUI's star cluster)."), QStringLiteral("name"), QStringLiteral("cluster") },
+        { QStringLiteral("scenario"), QStringLiteral("cluster (dimensionless, G M = 1, R = 1; default), merger (two clusters), galaxy (stellar disc in a fixed halo) or app (the GUI's star cluster)."), QStringLiteral("name"), QStringLiteral("cluster") },
         { QStringLiteral("points"), QStringLiteral("Number of point masses (default 1024)."), QStringLiteral("n"), QStringLiteral("1024") },
         { QStringLiteral("steps"), QStringLiteral("Number of steps (default 200)."), QStringLiteral("n"), QStringLiteral("200") },
         { QStringLiteral("reports"), QStringLiteral("Number of measurements during the run (default 10)."), QStringLiteral("n"), QStringLiteral("10") },
@@ -412,6 +423,10 @@ int runSelfCheck(const QStringList& arguments)
         { QStringLiteral("bench"), QStringLiteral("Only time the steps for each of these comma-separated point counts."), QStringLiteral("list") },
         { QStringLiteral("checkpoint"), QStringLiteral("Save the exact state to FILE at every measurement (atomically). If FILE exists, resume from it: "
                                                        "--steps is then the total to reach, and --csv is appended to."), QStringLiteral("file") },
+        { QStringLiteral("halo-mass"), QStringLiteral("galaxy: G * M of the fixed Plummer halo, in units of the disc's (default 2)."), QStringLiteral("m"), QStringLiteral("2") },
+        { QStringLiteral("halo-radius"), QStringLiteral("galaxy: core radius of the halo (default 1)."), QStringLiteral("a"), QStringLiteral("1") },
+        { QStringLiteral("toomre"), QStringLiteral("galaxy: Toomre Q of the disc (default 1.2)."), QStringLiteral("q"), QStringLiteral("1.2") },
+        { QStringLiteral("scale-length"), QStringLiteral("galaxy: exponential scale length of the disc (default 0.3)."), QStringLiteral("rd"), QStringLiteral("0.3") },
         { QStringLiteral("lyapunov"), QStringLiteral("Measure the largest Lyapunov exponent (Benettin's method): a second copy perturbed by D0 in phase space, "
                                                      "renormalised every --report-every steps (default 20)."), QStringLiteral("d0") },
         { QStringLiteral("report-every"), QStringLiteral("Measure (and checkpoint) every N steps instead of --reports times."), QStringLiteral("n") },
@@ -424,7 +439,7 @@ int runSelfCheck(const QStringList& arguments)
     const uint32_t iterations = parser.value(QStringLiteral("iterations")).toUInt();
     const double dt = parser.value(QStringLiteral("dt")).toDouble();
     const uint32_t seed = parser.value(QStringLiteral("seed")).toUInt();
-    if (steps == 0 || iterations == 0 || (scenario_name != QLatin1String("cluster") && scenario_name != QLatin1String("merger") && scenario_name != QLatin1String("app"))) {
+    if (steps == 0 || iterations == 0 || (scenario_name != QLatin1String("cluster") && scenario_name != QLatin1String("merger") && scenario_name != QLatin1String("galaxy") && scenario_name != QLatin1String("app"))) {
         std::fprintf(stderr, "Invalid arguments; see --check --help.\n");
         return 2;
     }
@@ -436,6 +451,10 @@ int runSelfCheck(const QStringList& arguments)
             return appScenario(n, seed, dt, iterations);
         if (scenario_name == QLatin1String("merger"))
             return mergerScenario(n, seed, dt, iterations, softening, virial, rotation);
+        if (scenario_name == QLatin1String("galaxy"))
+            return galaxyScenario(n, seed, dt, iterations, parser.isSet(QStringLiteral("softening")) ? softening : 0.015,
+                parser.value(QStringLiteral("halo-mass")).toDouble(), parser.value(QStringLiteral("halo-radius")).toDouble(),
+                parser.value(QStringLiteral("toomre")).toDouble(), parser.value(QStringLiteral("scale-length")).toDouble());
         return clusterScenario(n, seed, dt, iterations, softening, virial, rotation);
     };
 
@@ -516,14 +535,17 @@ int runSelfCheck(const QStringList& arguments)
         return 0;
     }
     const QString ref_mode = parser.value(QStringLiteral("reference"));
-    // The CPU comparisons start from t = 0 and cannot be resumed.
-    const bool reference = !resume && (ref_mode == QLatin1String("on") || (ref_mode == QLatin1String("auto") && n <= 2048));
+    // The CPU comparisons start from t = 0 and cannot be resumed; they do not model the galaxy's halo.
+    const bool no_cpu = resume || scenario_name == QLatin1String("galaxy");
+    const bool reference = !no_cpu && (ref_mode == QLatin1String("on") || (ref_mode == QLatin1String("auto") && n <= 2048));
     std::optional<Scenario> sc;
     NBodySim2D sim;
     GpuInvariants inv0;
     if (resume) {
         const CheckpointHeader& h = resume->h;
-        const NBodyParams p{ h.attraction, h.softening, h.time_step, h.iterations };
+        NBodyParams p{ h.attraction, h.softening, h.time_step, h.iterations };
+        p.halo_gm = h.halo_gm;
+        p.halo_radius = h.halo_radius;
         QRhiCommandBuffer* cb = nullptr;
         QString error;
         if (rhi->beginOffscreenFrame(&cb) != QRhi::FrameOpSuccess)
@@ -564,7 +586,7 @@ int runSelfCheck(const QStringList& arguments)
 
     std::unique_ptr<LeapfrogReference> leap;
     double leap_e0 = 0.0;
-    if (parser.isSet(QStringLiteral("leapfrog")) && !resume) {
+    if (parser.isSet(QStringLiteral("leapfrog")) && !no_cpu) {
         leap = std::make_unique<LeapfrogReference>(sc->params, sc->state);
         leap_e0 = leap->energy();
     }
@@ -667,6 +689,8 @@ int runSelfCheck(const QStringList& arguments)
         h.worst_energy = worst_e;
         h.momentum_exact = momentum_exact ? 1 : 0;
         h.overflow = overflow ? 1 : 0;
+        h.halo_gm = params.halo_gm;
+        h.halo_radius = params.halo_radius;
         const QByteArray name = scenario_label.toLatin1().left(sizeof(h.scenario) - 1);
         std::memcpy(h.scenario, name.constData(), static_cast<size_t>(name.size()));
         if (!saveCheckpoint(checkpoint_path, c)) {
@@ -756,7 +780,11 @@ int runSelfCheck(const QStringList& arguments)
     constexpr double REFERENCE_TOL = 1e-10; // GPU vs CPU positions at the first measurement
     const bool energy_ok = worst_e <= ENERGY_TOL;
     const bool ref_ok = !reference || (first_ref_dev >= 0.0 && first_ref_dev <= REFERENCE_TOL);
-    std::printf("\nmomentum   %s\n", momentum_exact ? "conserved exactly (bit for bit) at every measurement" : "NOT exact");
+    const bool halo = params.halo_gm > 0.0;
+    if (halo)
+        std::printf("\nmomentum   exchanged with the fixed halo (not conserved by design); angular momentum and energy are\n");
+    else
+        std::printf("\nmomentum   %s\n", momentum_exact ? "conserved exactly (bit for bit) at every measurement" : "NOT exact");
     std::printf("energy     worst |dE/E0| = %.3e (limit %.0e)\n", worst_e, ENERGY_TOL);
     std::printf("solver     worst last-iteration change of x' = %.3e\n", worst_residual);
     if (unconverged)
@@ -767,7 +795,7 @@ int runSelfCheck(const QStringList& arguments)
         std::printf("reference  max |x_gpu - x_cpu| at the first measurement = %.3e (limit %.0e)\n", first_ref_dev, REFERENCE_TOL);
     if (reverse_dev >= 0.0)
         std::printf("reversal   max |x_back - x_start| = %.3e\n", reverse_dev);
-    const bool pass = momentum_exact && energy_ok && ref_ok && !overflow;
+    const bool pass = (momentum_exact || halo) && energy_ok && ref_ok && !overflow;
     std::printf("result     %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
 }
