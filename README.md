@@ -281,6 +281,20 @@ With `commit` it also commits and pushes the run directory after each segment:
 tools/longrun.sh runs/long 1800 4 commit -- --points 4096 --steps 1000000 --report-every 1000
 ```
 
+### Disc galaxies
+
+```sh
+xvfb-run -a ./build/NBody --check --scenario galaxy --points 8192 --steps 10000 --halo-mass 3 --toomre 1.0 --snapshots gal/
+```
+
+`--scenario galaxy` sets up a 2D stellar disc:
+- **Disc:** exponential surface density, scale length `--scale-length` (default 0.3), truncated at 5 scale lengths. The disc mass sets the units: G·M_disc = 1.
+- **Halo:** a fixed Plummer sphere of mass `--halo-mass` (in disc masses) and core radius `--halo-radius`, standing for the dark-matter halo.
+- **Circular speeds:** measured from the sampled stars' own softened forces plus the halo.
+- **Random motions:** the radial velocity dispersion follows from Toomre's stability parameter Q (`--toomre`, default 1.2), with the epicyclic azimuthal dispersion and asymmetric drift.
+
+The halo enters the discrete-gradient step as one immovable extra point, so energy and angular momentum stay conserved to machine precision. Linear momentum is exchanged with the fixed halo, so it is no longer conserved, and `--check` says so. A light halo lets the disc form a bar within a few rotations, as in Hohl (1971). A heavy one stabilises the disc, as Ostriker and Peebles (1973) argued.
+
 ### Chaos: the largest Lyapunov exponent
 
 ```sh
